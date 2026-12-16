@@ -62,6 +62,34 @@ func TestFor(t *testing.T) {
 	}
 }
 
+type ptrSchemaer struct{}
+
+func (*ptrSchemaer) JSONSchema() map[string]any {
+	return map[string]any{"type": "string", "format": "ptr"}
+}
+
+type withPointers struct {
+	Value  *decimal     `json:"value"`  // 值接收者，字段为指针（曾在 nil 指针上调用而 panic）
+	ByPtr  ptrSchemaer  `json:"by_ptr"` // 指针接收者，字段为值
+	ByPtr2 *ptrSchemaer `json:"by_ptr2"`
+}
+
+func TestSchemaerThroughPointers(t *testing.T) {
+	m, err := FromType(reflect.TypeOf(withPointers{}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	props := m["properties"].(map[string]any)
+	if props["value"].(map[string]any)["pattern"] == nil {
+		t.Errorf("value: %v", props["value"])
+	}
+	for _, k := range []string{"by_ptr", "by_ptr2"} {
+		if props[k].(map[string]any)["format"] != "ptr" {
+			t.Errorf("%s: %v", k, props[k])
+		}
+	}
+}
+
 type node struct {
 	Next *node `json:"next"`
 }

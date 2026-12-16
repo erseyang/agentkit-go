@@ -62,6 +62,10 @@ const (
 	ActionWrite       = capability.ActionWrite
 	ActionDestructive = capability.ActionDestructive
 
+	VerdictAllow           = port.VerdictAllow
+	VerdictDeny            = port.VerdictDeny
+	VerdictRequireApproval = port.VerdictRequireApproval
+
 	ApprovalAsync = approval.ModeAsync
 	ApprovalSync  = approval.ModeSync
 

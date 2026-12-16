@@ -50,10 +50,14 @@ type generator struct {
 }
 
 func (g *generator) gen(t reflect.Type) (map[string]any, error) {
+	// 指针先解引用：避免在 nil 指针上调用值接收者的 JSONSchema()。
+	if t.Kind() == reflect.Pointer {
+		return g.gen(t.Elem())
+	}
 	if t.Implements(schemaerType) {
 		return reflect.Zero(t).Interface().(schemaer).JSONSchema(), nil
 	}
-	if t.Kind() != reflect.Pointer && reflect.PointerTo(t).Implements(schemaerType) {
+	if reflect.PointerTo(t).Implements(schemaerType) {
 		return reflect.New(t).Interface().(schemaer).JSONSchema(), nil
 	}
 	switch t {
@@ -64,8 +68,6 @@ func (g *generator) gen(t reflect.Type) (map[string]any, error) {
 	}
 
 	switch t.Kind() {
-	case reflect.Pointer:
-		return g.gen(t.Elem())
 	case reflect.Bool:
 		return map[string]any{"type": "boolean"}, nil
 	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
