@@ -1,13 +1,22 @@
 # agentkit 示例
 
 每个示例都是独立的 `main` 包。默认使用脚本化的 `agenttest.MockScriptedLLM`，**无需网络和密钥**即可运行，
-便于直接观察框架行为；设置下列环境变量后切换为 OpenAI 兼容的真实模型（需 `adapter/openai` 流式实现完成后可用）：
+便于直接观察框架行为。设置 `AGENTKIT_BASE_URL` 后切换为 OpenAI 兼容的真实模型：
 
 ```bash
+# 本地 Ollama（无需密钥）
+export AGENTKIT_BASE_URL=http://localhost:11434/v1
+export AGENTKIT_MODEL=qwen2.5:3b
+export AGENTKIT_NATIVE_JSON_SCHEMA=1   # 可选：Generate[T] 使用原生 json_schema
+
+# 或云端服务
 export AGENTKIT_BASE_URL=https://dashscope.aliyuncs.com/compatible-mode/v1
 export AGENTKIT_API_KEY=...
 export AGENTKIT_MODEL=qwen-plus
 ```
+
+以上变量也可写进仓库根目录的 `.env`（模板见 [.env.example](../.env.example)），运行前执行 `set -a; . ./.env; set +a`。
+接真实模型时脚本不再生效，输出由模型决定。
 
 | 示例 | 场景 | 演示的能力 |
 | :--- | :--- | :--- |

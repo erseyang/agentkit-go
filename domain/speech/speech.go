@@ -42,7 +42,7 @@ type Capabilities struct {
 	Diarization          bool
 	StreamingDiarization bool          // 预留：实时流原生说话人分离
 	SampleRate           int           // 厂商要求的采样率
-	MaxSessionDuration   time.Duration // 单连接最长时长，0 表示不限；到期由 app/transcribe 自动续接
+	MaxSessionDuration   time.Duration // 单连接最长时长，0 表示不限
 }
 
 // TranscribeConfig 是流式转写配置。

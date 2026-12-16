@@ -26,8 +26,3 @@ type BatchTranscriber interface {
 	Capabilities() speech.Capabilities
 	Transcribe(ctx context.Context, audioURI string, opts speech.BatchOptions) ([]speech.Segment, error)
 }
-
-// RealtimeProvider 是双向实时语音对话端口（M5 预留，暂不定义方法）。
-type RealtimeProvider interface {
-	Capabilities() speech.Capabilities
-}

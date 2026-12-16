@@ -1,7 +1,7 @@
 // Package exampleutil 是示例程序共用的小工具。
 //
 // 默认使用脚本化的 MockScriptedLLM，无需网络与密钥即可运行；
-// 设置 AGENTKIT_API_KEY 后切换为 OpenAI 兼容的真实模型（需 adapter/openai 实现后可用）。
+// 设置 AGENTKIT_BASE_URL 后切换为 OpenAI 兼容的真实模型（如本地 Ollama: http://localhost:11434/v1）。
 package exampleutil
 
 import (
@@ -13,19 +13,23 @@ import (
 	agentkit "go.qbxhub.com/agentkit-go"
 	"go.qbxhub.com/agentkit-go/adapter/openai"
 	"go.qbxhub.com/agentkit-go/agenttest"
+	"go.qbxhub.com/agentkit-go/port"
 )
 
-// LLM 返回真实模型（配置了密钥时）或按 script 回复的脚本化模型。
+// LLM 返回真实模型（设置了 AGENTKIT_BASE_URL 时）或按 script 回复的脚本化模型。
 func LLM(script ...agenttest.Reply) agentkit.LLM {
-	if key := os.Getenv("AGENTKIT_API_KEY"); key != "" {
-		fmt.Println("[使用真实模型]", os.Getenv("AGENTKIT_MODEL"))
+	if base := os.Getenv("AGENTKIT_BASE_URL"); base != "" {
+		fmt.Println("[使用真实模型]", base, os.Getenv("AGENTKIT_MODEL"))
 		return openai.New(openai.Config{
-			BaseURL: os.Getenv("AGENTKIT_BASE_URL"),
-			APIKey:  key,
+			BaseURL: base,
+			APIKey:  os.Getenv("AGENTKIT_API_KEY"), // Ollama 等本地服务可不设
 			Model:   os.Getenv("AGENTKIT_MODEL"),
+			Capabilities: port.LLMCapabilities{
+				NativeJSONSchema: os.Getenv("AGENTKIT_NATIVE_JSON_SCHEMA") == "1",
+			},
 		})
 	}
-	fmt.Println("[使用脚本化模型 MockScriptedLLM，设置 AGENTKIT_API_KEY 可切换为真实模型]")
+	fmt.Println("[使用脚本化模型 MockScriptedLLM，设置 AGENTKIT_BASE_URL 可切换为真实模型]")
 	return agenttest.NewMockScriptedLLM(script...)
 }
 

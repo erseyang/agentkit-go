@@ -33,8 +33,8 @@ type ToolResult struct {
 
 // Event 是 Run 产生的领域事件，带单调递增序号 Seq。
 //
-// 前端 StreamEvent、AuditEntry 与 Observer 指标都由同一份领域事件投影生成
-// （见 app/projection），主循环不直接埋点。
+// 推送给调用方的 StreamEvent 与 Observer 观测都基于同一份领域事件，
+// 保证各方看到的数据一致。
 type Event struct {
 	Seq        uint64                 `json:"seq"`
 	RunID      string                 `json:"run_id"`

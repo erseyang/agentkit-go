@@ -33,7 +33,7 @@ type (
 	Principal = run.Principal
 	RunStatus = run.Status
 	EventType = run.EventType
-	// StreamEvent 是推送给调用方的事件。M2 起将由 app/projection 投影并带 schema_version。
+	// StreamEvent 是推送给调用方的事件。
 	StreamEvent = run.Event
 )
 

@@ -13,9 +13,6 @@ import (
 	"go.qbxhub.com/agentkit-go/domain/conversation"
 )
 
-// ErrNotImplemented 表示该能力属于后续里程碑，尚未实现。
-var ErrNotImplemented = errors.New("agentkit: not implemented yet")
-
 // Agent 是无状态的 Agent 单例，可被多个请求并发复用。
 type Agent struct {
 	name   string
@@ -94,7 +91,7 @@ func (r RunRequest) messages() []Message {
 
 // RunStream 流式执行并推送事件。消费端可随时 break，资源会被完整释放。
 //
-// M1 中事件直接来自当前请求的执行；M2 起等价于 Start + Subscribe。
+// 运行与当前请求的 ctx 绑定：ctx 取消即停止运行。
 func (a *Agent) RunStream(ctx context.Context, req RunRequest) iter.Seq2[StreamEvent, error] {
 	return a.runner.Stream(ctx, runner.Request{Messages: req.messages(), Principal: req.Principal})
 }
@@ -131,19 +128,4 @@ func collect(events iter.Seq2[StreamEvent, error]) (*Result, error) {
 		}
 	}
 	return nil, errors.New("agentkit: run ended without completion")
-}
-
-// Start 在后台启动运行并立即返回 runID（M2）。
-func (a *Agent) Start(ctx context.Context, req RunRequest) (string, error) {
-	return "", ErrNotImplemented
-}
-
-// Subscribe 从 afterSeq 之后续读运行事件（M2）。
-func (a *Agent) Subscribe(ctx context.Context, runID string, afterSeq uint64) iter.Seq2[StreamEvent, error] {
-	return func(yield func(StreamEvent, error) bool) { yield(StreamEvent{}, ErrNotImplemented) }
-}
-
-// Resume 在审批决策后恢复挂起的运行（M2）。
-func (a *Agent) Resume(ctx context.Context, approvalID string, d Decision) error {
-	return ErrNotImplemented
 }
