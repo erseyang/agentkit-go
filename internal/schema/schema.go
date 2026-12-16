@@ -11,6 +11,7 @@ package schema
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"reflect"
 	"strings"
 	"time"
@@ -25,6 +26,22 @@ var (
 	timeType     = reflect.TypeOf(time.Time{})
 	rawType      = reflect.TypeOf(json.RawMessage(nil))
 )
+
+// nullable 让 Schema 额外接受 null。
+func nullable(s map[string]any) map[string]any {
+	switch t := s["type"].(type) {
+	case string:
+		s["type"] = []any{t, "null"}
+	case []any:
+		for _, x := range t {
+			if x == "null" {
+				return s
+			}
+		}
+		s["type"] = append(t, "null")
+	}
+	return s
+}
 
 // For 推导 T 的 JSON Schema。
 func For[T any]() (json.RawMessage, error) {
@@ -50,15 +67,21 @@ type generator struct {
 }
 
 func (g *generator) gen(t reflect.Type) (map[string]any, error) {
-	// 指针先解引用：避免在 nil 指针上调用值接收者的 JSONSchema()。
+	// 指针先解引用（避免在 nil 指针上调用值接收者的 JSONSchema()），并允许 null：
+	// Go 中 nil 指针与 JSON null 对应，模型对可选字段传 null 是合法的。
 	if t.Kind() == reflect.Pointer {
-		return g.gen(t.Elem())
+		s, err := g.gen(t.Elem())
+		if err != nil {
+			return nil, err
+		}
+		return nullable(s), nil
 	}
+	// 自定义 Schema 做浅拷贝，避免后续加 description 时改到实现方共享的 map。
 	if t.Implements(schemaerType) {
-		return reflect.Zero(t).Interface().(schemaer).JSONSchema(), nil
+		return maps.Clone(reflect.Zero(t).Interface().(schemaer).JSONSchema()), nil
 	}
 	if reflect.PointerTo(t).Implements(schemaerType) {
-		return reflect.New(t).Interface().(schemaer).JSONSchema(), nil
+		return maps.Clone(reflect.New(t).Interface().(schemaer).JSONSchema()), nil
 	}
 	switch t {
 	case timeType:
@@ -158,7 +181,14 @@ func (g *generator) collectFields(t reflect.Type, props map[string]any, required
 			s["description"] = d
 		}
 		if e := f.Tag.Get("enum"); e != "" {
-			s["enum"] = strings.Split(e, ",")
+			var vals []any
+			for _, v := range strings.Split(e, ",") {
+				vals = append(vals, v)
+			}
+			if f.Type.Kind() == reflect.Pointer {
+				vals = append(vals, nil) // 可选枚举字段允许 null
+			}
+			s["enum"] = vals
 		}
 		props[name] = s
 		optional := f.Type.Kind() == reflect.Pointer || strings.Contains(opts, "omitempty")

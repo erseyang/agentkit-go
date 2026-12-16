@@ -28,7 +28,9 @@ func WithSchemaName(name string) GenerateOption { return func(o *generateOptions
 
 // Generate 让 Agent 输出强类型结果 T。
 //
-// 模型支持原生 json_schema 时直接使用；否则降级为提示词约束 + 解析校验重试。
+// 模型支持原生 json_schema 时直接使用；否则降级为提示词约束。两种模式下输出都会
+// 按 T 的 JSON Schema 校验（required / enum / pattern 等），不通过时把具体问题
+// 反馈给模型重试，最多重试 WithMaxRetries 次。
 func Generate[T any](ctx context.Context, a *Agent, req RunRequest, opts ...GenerateOption) (T, error) {
 	var zero T
 	o := generateOptions{maxRetries: 2, name: "output"}
@@ -39,12 +41,15 @@ func Generate[T any](ctx context.Context, a *Agent, req RunRequest, opts ...Gene
 	if err != nil {
 		return zero, err
 	}
+	validator, err := schema.Compile(sch)
+	if err != nil {
+		return zero, err
+	}
 
 	msgs := req.messages()
 	rreq := runner.Request{Principal: req.Principal}
-	native := a.runner.Config().LLM.Capabilities().NativeJSONSchema
-	if native {
-		rreq.ResponseFormat = &port.ResponseFormat{Name: o.name, Schema: sch, Strict: true}
+	if a.runner.Config().LLM.Capabilities().NativeJSONSchema {
+		rreq.ResponseFormat = &port.ResponseFormat{Name: o.name, Schema: sch, Strict: schema.StrictCompatible(sch)}
 	} else {
 		msgs = append(msgs, conversation.NewText(conversation.RoleUser,
 			"请只输出一个符合下列 JSON Schema 的 JSON 对象，不要输出任何其他文字：\n"+string(sch)))
@@ -58,19 +63,16 @@ func Generate[T any](ctx context.Context, a *Agent, req RunRequest, opts ...Gene
 			return zero, err
 		}
 		text := res.Text()
+		raw := []byte(extractJSON(text))
 		var out T
-		if err := json.Unmarshal([]byte(extractJSON(text)), &out); err == nil {
-			// TODO(M1): 按 Schema 校验 required / enum 等约束。
-			return out, nil
-		} else {
-			lastErr = err
-		}
-		if native {
-			break
+		if lastErr = validator.Validate(raw); lastErr == nil {
+			if lastErr = json.Unmarshal(raw, &out); lastErr == nil {
+				return out, nil
+			}
 		}
 		msgs = append(msgs,
 			conversation.NewText(conversation.RoleAssistant, text),
-			conversation.NewText(conversation.RoleUser, fmt.Sprintf("上面的输出无法解析为合法 JSON（%v），请重新只输出 JSON。", lastErr)),
+			conversation.NewText(conversation.RoleUser, fmt.Sprintf("上面的输出不符合要求：%v。请修正后只输出 JSON。", lastErr)),
 		)
 	}
 	return zero, fmt.Errorf("agentkit: structured output: %w", lastErr)

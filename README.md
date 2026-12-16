@@ -46,7 +46,7 @@ out, err := agentkit.Generate[Summary](ctx, ag, req) // 泛型结构化输出
 
 | 里程碑 | 状态 |
 | :--- | :--- |
-| M1 最小可用内核 | 进行中：消息模型、Schema 推导、ReAct 循环（并发工具 / 共享预算 / 错误熔断）、`Generate[T]`、`slogobs`、`MockScriptedLLM` 已就绪；`adapter/openai` 流式适配器（含 Ollama 集成测试）已就绪；参数 Schema 校验待完成 |
+| M1 最小可用内核 | 已完成：多模态消息模型、Schema 推导与校验（工具参数、`Generate[T]` 输出）、ReAct 循环（并发工具 / 共享预算 / 错误熔断）、OpenAI 兼容流式适配器、`CanUse` 权限过滤、`slogobs`、`MockScriptedLLM`；对真实模型的验证见 `make ollama-test` |
 | M1.5 语音转写 | `domain/speech`、`AlignSpeakers` 与转写端口已就绪；音频重采样、转写会话层、千问适配器待开发 |
 | M2 运行实体与审批 | 领域模型（Run 状态机、Approval、Session 乐观锁）与端口已定义；后台运行与断线续读（`Start` / `Subscribe`）、审批恢复（`Resume`）、子 Agent、内存仓储待开发 |
 | M3 上下文与 Skill | 待开发：动静分离组装、三级压缩、版本化 Skill 与 `load_skill` |

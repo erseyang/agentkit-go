@@ -159,3 +159,61 @@ func TestGenerateNative(t *testing.T) {
 		t.Errorf("out = %+v", out)
 	}
 }
+
+type ticket struct {
+	Category string  `json:"category" enum:"refund,complaint"`
+	Note     *string `json:"note"`
+}
+
+func TestGenerateSchemaViolationRetries(t *testing.T) {
+	llm := agenttest.NewMockScriptedLLM(
+		agenttest.TextReply(`{"category":"other"}`),              // enum 不符
+		agenttest.TextReply(`{"category":"refund","x":1}`),       // 多余字段
+		agenttest.TextReply(`{"category":"refund","note":null}`), // 通过
+	)
+	ag, _ := agentkit.New("t", agentkit.WithLLM(llm))
+	out, err := agentkit.Generate[ticket](context.Background(), ag, agentkit.RunRequest{Input: "x"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.Category != "refund" || out.Note != nil {
+		t.Errorf("out = %+v", out)
+	}
+	reqs := llm.Requests()
+	feedback := reqs[1].Messages[len(reqs[1].Messages)-1].Text()
+	if !strings.Contains(feedback, `/category: must be one of ["refund","complaint"]`) {
+		t.Errorf("feedback to model = %q", feedback)
+	}
+	if !strings.Contains(reqs[2].Messages[len(reqs[2].Messages)-1].Text(), "/x: unexpected property") {
+		t.Errorf("second feedback missing")
+	}
+}
+
+func TestGenerateNativeRetriesAndStrictFlag(t *testing.T) {
+	llm := agenttest.NewMockScriptedLLM(
+		agenttest.TextReply(`{"category":"nope"}`),
+		agenttest.TextReply(`{"category":"complaint"}`),
+	)
+	llm.Caps.NativeJSONSchema = true
+	ag, _ := agentkit.New("t", agentkit.WithLLM(llm))
+	out, err := agentkit.Generate[ticket](context.Background(), ag, agentkit.RunRequest{Input: "x"})
+	if err != nil || out.Category != "complaint" {
+		t.Fatalf("out=%+v err=%v", out, err)
+	}
+	// ticket 含可选字段，不满足 strict 要求，应以非 strict 发送。
+	if rf := llm.Requests()[0].ResponseFormat; rf == nil || rf.Strict {
+		t.Errorf("response format = %+v", rf)
+	}
+}
+
+func TestGenerateGivesUpAfterMaxRetries(t *testing.T) {
+	llm := agenttest.NewMockScriptedLLM(agenttest.TextReply("a"), agenttest.TextReply("b"))
+	ag, _ := agentkit.New("t", agentkit.WithLLM(llm))
+	_, err := agentkit.Generate[ticket](context.Background(), ag, agentkit.RunRequest{Input: "x"}, agentkit.WithMaxRetries(1))
+	if err == nil || !strings.Contains(err.Error(), "structured output") {
+		t.Fatalf("err = %v", err)
+	}
+	if n := len(llm.Requests()); n != 2 {
+		t.Errorf("llm calls = %d, want 2", n)
+	}
+}

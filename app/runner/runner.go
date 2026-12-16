@@ -20,6 +20,7 @@ import (
 	"go.qbxhub.com/agentkit-go/domain/capability"
 	"go.qbxhub.com/agentkit-go/domain/conversation"
 	"go.qbxhub.com/agentkit-go/domain/run"
+	"go.qbxhub.com/agentkit-go/internal/schema"
 	"go.qbxhub.com/agentkit-go/port"
 )
 
@@ -54,8 +55,9 @@ type Request struct {
 
 // Runner 是无状态的 ReAct 执行器。
 type Runner struct {
-	cfg   Config
-	tools map[string]capability.Tool
+	cfg        Config
+	tools      map[string]capability.Tool
+	validators map[string]*schema.Validator // 工具参数校验器，New 时预编译
 }
 
 // New 校验配置并创建 Runner。
@@ -70,17 +72,23 @@ func New(cfg Config) (*Runner, error) {
 		cfg.MaxRepeatedErrors = defaultMaxRepeatedErrors
 	}
 	tools := make(map[string]capability.Tool, len(cfg.Tools))
+	validators := make(map[string]*schema.Validator, len(cfg.Tools))
 	for _, t := range cfg.Tools {
-		name := t.Spec().Name
-		if name == "" {
+		spec := t.Spec()
+		if spec.Name == "" {
 			return nil, errors.New("runner: tool name is empty")
 		}
-		if _, dup := tools[name]; dup {
-			return nil, fmt.Errorf("runner: duplicate tool %q", name)
+		if _, dup := tools[spec.Name]; dup {
+			return nil, fmt.Errorf("runner: duplicate tool %q", spec.Name)
 		}
-		tools[name] = t
+		v, err := schema.Compile(spec.Parameters)
+		if err != nil {
+			return nil, fmt.Errorf("runner: tool %q: %w", spec.Name, err)
+		}
+		tools[spec.Name] = t
+		validators[spec.Name] = v
 	}
-	return &Runner{cfg: cfg, tools: tools}, nil
+	return &Runner{cfg: cfg, tools: tools, validators: validators}, nil
 }
 
 // Config 返回配置副本。
@@ -312,7 +320,9 @@ func (l *loop) invoke(ctx context.Context, call conversation.ToolCall) (res run.
 	if !json.Valid(call.Arguments) {
 		return errorResult(call, errors.New("arguments are not valid JSON")), true
 	}
-	// TODO(M1): 按工具 Schema 校验参数。
+	if err := l.r.validators[call.Name].Validate(call.Arguments); err != nil {
+		return errorResult(call, fmt.Errorf("invalid arguments: %w", err)), true
+	}
 	if p := l.r.cfg.Policy; p != nil {
 		v, err := p.Evaluate(ctx, l.req.Principal, call, t.Kind())
 		if err != nil {
