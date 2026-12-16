@@ -1,6 +1,6 @@
 // chat_basic 演示基础流式对话、泛型工具与结构化输出。
 //
-// 运行：
+// 运行（变量也可写进仓库根目录的 .env，启动时自动加载）：
 //
 //	export AGENTKIT_BASE_URL=https://dashscope.aliyuncs.com/compatible-mode/v1
 //	export AGENTKIT_API_KEY=...
@@ -19,6 +19,7 @@ import (
 	agentkit "go.qbxhub.com/agentkit-go"
 	"go.qbxhub.com/agentkit-go/adapter/openai"
 	"go.qbxhub.com/agentkit-go/adapter/slogobs"
+	_ "go.qbxhub.com/agentkit-go/examples/internal/exampleutil" // 自动加载根目录 .env
 )
 
 type timeArgs struct {

@@ -15,7 +15,8 @@ export AGENTKIT_API_KEY=...
 export AGENTKIT_MODEL=qwen-plus
 ```
 
-以上变量也可写进仓库根目录的 `.env`（模板见 [.env.example](../.env.example)），运行前执行 `set -a; . ./.env; set +a`。
+以上变量也可写进仓库根目录的 `.env`（模板见 [.env.example](../.env.example)），示例启动时会自动加载，无论从哪个目录 `go run`。
+shell 中已 export 的变量优先，不会被 `.env` 覆盖。
 接真实模型时脚本不再生效，输出由模型决定。
 
 | 示例 | 场景 | 演示的能力 |
