@@ -2,6 +2,7 @@
 package run
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"time"
@@ -60,6 +61,19 @@ type Principal struct {
 	Tenant  string            `json:"tenant,omitempty"`
 	Roles   []string          `json:"roles,omitempty"`
 	Attrs   map[string]string `json:"attrs,omitempty"`
+}
+
+type principalKey struct{}
+
+// WithPrincipal 把发起人身份放进 ctx。框架在调用工具前设置，工具据此做租户隔离与鉴权。
+func WithPrincipal(ctx context.Context, p Principal) context.Context {
+	return context.WithValue(ctx, principalKey{}, p)
+}
+
+// PrincipalFrom 取出发起人身份。审批通过后的执行同样是发起人身份（而非审批人）。
+func PrincipalFrom(ctx context.Context) (Principal, bool) {
+	p, ok := ctx.Value(principalKey{}).(Principal)
+	return p, ok
 }
 
 // Run 是单次后台运行的聚合根。Version 用于跨 Pod CAS 抢占。

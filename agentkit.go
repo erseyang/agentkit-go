@@ -54,8 +54,27 @@ func WithBudget(b Budget) Option { return func(o *options) { o.cfg.Budget = b } 
 // WithPolicy 设置权限风控引擎。设置后模型可使用内置的 wait_for_approvals 工具。
 func WithPolicy(p PolicyEngine) Option { return func(o *options) { o.cfg.Policy = p } }
 
-// WithObserver 设置观测器（如 adapter/slogobs）。
+// WithObserver 设置观测器（如 adapter/slogobs）。需要多个时用 MultiObserver 组合。
 func WithObserver(obs Observer) Option { return func(o *options) { o.eng.Observer = obs } }
+
+// MultiObserver 把事件依次分发给多个观测器（nil 会被跳过）。
+func MultiObserver(obs ...Observer) Observer {
+	var list multiObserver
+	for _, o := range obs {
+		if o != nil {
+			list = append(list, o)
+		}
+	}
+	return list
+}
+
+type multiObserver []Observer
+
+func (m multiObserver) OnEvent(ctx context.Context, ev StreamEvent) {
+	for _, o := range m {
+		o.OnEvent(ctx, ev)
+	}
+}
 
 // WithMaxParallelTools 设置单步内工具并发上限。
 func WithMaxParallelTools(n int) Option { return func(o *options) { o.cfg.MaxParallelTools = n } }

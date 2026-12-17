@@ -86,11 +86,25 @@ ag, err := agentkit.New("support",
 | `app/` | 应用用例：`runner`（ReAct 循环、审批单创建、`wait_for_approvals`）、`engine`（运行生命周期、续读、审批恢复、子 Agent、会话）、`contextmgr`（前缀组装、Token 估算、三级压缩）、`projection`（事件 → 事件流 / 审计 / 观测） |
 | `adapter/` | 零依赖适配器：`openai`（OpenAI 兼容流式接口，含 Ollama）、`slogobs` |
 | `internal/` | `schema`（反射推导 JSON Schema）、`clone`（内存实现共用的深拷贝） |
-| `agenttest/` | 测试替身：`MockScriptedLLM` 等 |
+| `agenttest/` | 测试替身：`MockScriptedLLM`；`Recorder`（录制真实模型交互，支持采样与脱敏）与 `ReplayLLM`（按录制回放，`Strict` 校验请求一致） |
+| `contrib/` | 独立子模块（各自的 `go.mod`，按需引入第三方依赖），见下文 |
 | `examples/` | 示例程序 |
 | `scripts/check_deps.sh` | CI 门禁：零依赖 + 分层依赖方向 |
 
 目录只包含已实现的代码；后续能力（见下方进度）的包会随实现一起加入。
+
+### contrib 子模块
+
+| 模块 | 说明 | 第三方依赖 |
+| :--- | :--- | :--- |
+| `contrib/sqltool` | 只读多方言 SQL 工具（MySQL / PostgreSQL / SQLite）：只读事务、`BasicGuard` 词法守卫（按所有方言的字符串解释分别检查）、强制 `LIMIT`、超时、单元格截断、`OnTx` 租户钩子、大结果集 `Exporter` | 无（驱动由调用方注册；测试用 `modernc.org/sqlite`） |
+| `contrib/otel` | OpenTelemetry `gen_ai.*` 链路（审批恢复以 Span Link 关联、子 Agent 嵌套在父工具 span 下）与指标（时长、步数、Token 含缓存、TTFT、工具时长、审批、压缩），默认不采集原文 | `go.opentelemetry.io/otel` |
+| `contrib/mcp` | 把 MCP 服务端工具桥接为 agentkit 工具：按注解推断读 / 写 / 破坏性，走本地 Schema 校验、风控与审批，结果默认不可信 | `github.com/modelcontextprotocol/go-sdk` |
+| `contrib/sandbox` | 远程 Python 沙箱客户端与工具：同一运行复用沙箱会话，挂起等待审批时快照并释放、恢复后还原 | 无 |
+| `contrib/eval` | 离线批量评测：JSONL 评测集、规则判定与 LLM 评审、JSON / Markdown 报告、基线回归对比、`Main` 命令行入口 | 无 |
+
+contrib 模块在开发期通过 `replace` 指向本仓库根模块；`make ci` 会逐个执行 `go mod tidy -diff`、vet 与 race 测试。
+工具内可用 `agentkit.PrincipalFrom(ctx)` 取得发起人身份（审批后执行同样是发起人），`agentkit.MultiObserver` 组合多个观测器。
 
 ## 当前进度
 
@@ -100,13 +114,13 @@ ag, err := agentkit.New("support",
 | M1.5 语音转写 | `core/speech`、`AlignSpeakers` 与转写端口已就绪；音频重采样、转写会话层、千问适配器待开发 |
 | M2 运行实体与审批 | 已完成：Run / Approval / Session 仓储与内存实现（乐观锁、CAS 抢占）、`Start` / `Subscribe` 序号续读与心跳、`AsSubAgentTool`、Async / Sync 双模审批（`wait_for_approvals`、`PrincipalCodec`、改参复核、`BeforeResume`、TTL 过期）、事件统一投影到事件流 / `AuditLogger`（`Redactor` 脱敏）/ `Observer` |
 | M3 上下文与 Skill | 已完成：动静分离组装（`<runtime_context>`）、回差水位与三级压缩（折叠 / 摘要游标 / 整轮裁剪）、版本化 `SKILL.md`（`embed.FS` 与热更新 Provider、运行内版本锁定）与 `load_skill` |
-| M4 生态与质量 | 待开发：`contrib/*` 子模块（OpenAI 语音、SQL、沙箱、OTel、MCP、评测） |
+| M4 生态与质量 | 已完成：`contrib/sqltool`、`contrib/otel`、`contrib/mcp`、`contrib/sandbox`、`contrib/eval`，`agenttest` 录制回放；待办：`contrib/speech/openai`（依赖 M1.5）、发布 `v1.0.0` |
 | M5 实时语音对话 | 待开发 |
 
 ## 开发
 
 ```bash
-make ci          # gofmt + vet + 依赖门禁 + 示例编译 + race 测试
+make ci          # gofmt + vet + 依赖门禁 + 示例编译 + race 测试 + 各 contrib 子模块
 make integration # 真实调用外部 API 的测试（//go:build integration）
 make ollama-test # 本地 Ollama（OpenAI 兼容接口）集成测试，未启动时自动跳过
 ```

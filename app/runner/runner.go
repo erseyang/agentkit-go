@@ -633,7 +633,7 @@ func (l *loop) invoke(ctx context.Context, call conversation.ToolCall) (cr callR
 		return callResult{result: errorResult(call, err)}, false
 	}
 
-	tctx := capability.WithCallInfo(ctx, capability.CallInfo{RunID: l.req.RunID, ToolCallID: call.ID})
+	tctx := run.WithPrincipal(capability.WithCallInfo(ctx, capability.CallInfo{RunID: l.req.RunID, ToolCallID: call.ID}), l.req.Principal)
 	resp, err := safeCall(tctx, t, call.Arguments)
 	if err != nil {
 		return fail(err)
@@ -766,7 +766,7 @@ func (r *Runner) ExecApproved(ctx context.Context, req ExecApprovedRequest) run.
 			return errorResult(call, err)
 		}
 	}
-	tctx := capability.WithCallInfo(ctx, capability.CallInfo{RunID: ap.RunID, ToolCallID: ap.ToolCallID, Approver: ap.Approver})
+	tctx := run.WithPrincipal(capability.WithCallInfo(ctx, capability.CallInfo{RunID: ap.RunID, ToolCallID: ap.ToolCallID, Approver: ap.Approver}), req.Principal)
 	resp, err := safeCall(tctx, t, call.Arguments)
 	if err != nil {
 		return errorResult(call, err)

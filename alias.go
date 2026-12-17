@@ -26,7 +26,9 @@ type (
 	ToolResponse = capability.ToolResponse
 	ActionKind   = capability.ActionKind
 	JSONSchemaer = capability.JSONSchemaer
-	Skill        = capability.Skill
+	// CallInfo 是工具调用的上下文信息（运行 ID、调用 ID、审批人）。
+	CallInfo = capability.CallInfo
+	Skill    = capability.Skill
 	// SkillProvider 是 Skill 的来源（embed.FS、配置中心等）。
 	SkillProvider = capability.SkillProvider
 	// FSSkillProvider 从文件系统（通常是 embed.FS）读取 SKILL.md。
@@ -135,6 +137,13 @@ const (
 
 // Skill 构造。
 var (
+	// CallInfoFrom 在工具内取出调用信息。
+	CallInfoFrom = capability.CallInfoFrom
+	// PrincipalFrom 在工具内取出发起人身份（审批后执行时同样是发起人）。
+	PrincipalFrom = run.PrincipalFrom
+	// WithPrincipal 把发起人身份放进 ctx（单测中直接调用工具时使用）。
+	WithPrincipal = run.WithPrincipal
+
 	// ParseSkill 解析带 name / version / description 头部的 SKILL.md。
 	ParseSkill = capability.ParseSkill
 	// NewFSSkillProvider 读取 dir 下的 <name>/SKILL.md 与 *.md。
