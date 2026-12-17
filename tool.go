@@ -5,7 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 
-	"go.qbxhub.com/agentkit-go/domain/capability"
+	"go.qbxhub.com/agentkit-go/core/capability"
 	"go.qbxhub.com/agentkit-go/internal/schema"
 )
 

@@ -19,9 +19,9 @@ import (
 
 	"go.qbxhub.com/agentkit-go/app/projection"
 	"go.qbxhub.com/agentkit-go/app/runner"
-	"go.qbxhub.com/agentkit-go/domain/approval"
-	"go.qbxhub.com/agentkit-go/domain/conversation"
-	"go.qbxhub.com/agentkit-go/domain/run"
+	"go.qbxhub.com/agentkit-go/core/approval"
+	"go.qbxhub.com/agentkit-go/core/conversation"
+	"go.qbxhub.com/agentkit-go/core/run"
 	"go.qbxhub.com/agentkit-go/port"
 )
 
@@ -53,10 +53,26 @@ var (
 
 // Stores 是运行所需的仓储与事件流。子 Agent 运行沿用父运行的 Stores。
 type Stores struct {
-	Runs      run.RunRepository
-	Approvals approval.ApprovalRepository
+	Runs      run.Repository
+	Approvals approval.Repository
 	Sessions  conversation.SessionRepository // 可选：为空时不支持 SessionID
-	Events    port.EventSink
+	Events    run.EventSink
+}
+
+// FillMemoryDefaults 把未设置的仓储与事件流补成进程内存实现。
+func (s *Stores) FillMemoryDefaults() {
+	if s.Runs == nil {
+		s.Runs = run.NewMemoryRepository()
+	}
+	if s.Approvals == nil {
+		s.Approvals = approval.NewMemoryRepository()
+	}
+	if s.Sessions == nil {
+		s.Sessions = conversation.NewMemorySessionRepository()
+	}
+	if s.Events == nil {
+		s.Events = run.NewMemoryEventSink()
+	}
 }
 
 // BeforeResumeInfo 是 BeforeResume 钩子的入参。
@@ -230,7 +246,7 @@ func (e *Engine) projector(stores Stores, runID string, p run.Principal) *projec
 }
 
 // updateRun 以 CAS 方式修改并保存运行，r 原地更新。
-func updateRun(ctx context.Context, repo run.RunRepository, r *run.Run, mutate func(*run.Run) error) error {
+func updateRun(ctx context.Context, repo run.Repository, r *run.Run, mutate func(*run.Run) error) error {
 	expected := r.Version
 	if err := mutate(r); err != nil {
 		return err

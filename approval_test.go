@@ -13,7 +13,7 @@ import (
 
 	agentkit "go.qbxhub.com/agentkit-go"
 	"go.qbxhub.com/agentkit-go/agenttest"
-	"go.qbxhub.com/agentkit-go/domain/capability"
+	"go.qbxhub.com/agentkit-go/core/capability"
 )
 
 // ---- 测试替身 ----

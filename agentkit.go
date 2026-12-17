@@ -1,9 +1,9 @@
 // Package agentkit 是面向 Go 服务端的通用 AI Agent 开发框架门面。
 //
-// 调用方只需导入本包（以及所需的 adapter），内部的 domain / port / app 分层
+// 调用方只需导入本包（以及所需的 adapter），内部的 core（run / approval / conversation 等）/ port / app 分层
 // 通过类型别名重导出，见 alias.go。
 //
-// 运行实体默认保存在进程内存（adapter/memory），开箱即用；多副本部署时用
+// 运行实体默认保存在进程内存（各业务包的 Memory* 实现），开箱即用；多副本部署时用
 // WithStores 换成共享存储实现，同一棵主从 Agent 树应使用同一组存储。
 package agentkit
 
@@ -13,11 +13,10 @@ import (
 	"iter"
 	"time"
 
-	"go.qbxhub.com/agentkit-go/adapter/memory"
 	"go.qbxhub.com/agentkit-go/app/engine"
 	"go.qbxhub.com/agentkit-go/app/runner"
-	"go.qbxhub.com/agentkit-go/domain/conversation"
-	"go.qbxhub.com/agentkit-go/domain/run"
+	"go.qbxhub.com/agentkit-go/core/conversation"
+	"go.qbxhub.com/agentkit-go/core/run"
 )
 
 // Agent 是无状态的 Agent 单例，可被多个请求并发复用。
@@ -109,21 +108,7 @@ func New(name string, opts ...Option) (*Agent, error) {
 		return nil, err
 	}
 	s := &o.eng.Stores
-	if s.Runs == nil || s.Approvals == nil || s.Sessions == nil || s.Events == nil {
-		mem := memory.NewStore()
-		if s.Runs == nil {
-			s.Runs = mem.Runs
-		}
-		if s.Approvals == nil {
-			s.Approvals = mem.Approvals
-		}
-		if s.Sessions == nil {
-			s.Sessions = mem.Sessions
-		}
-		if s.Events == nil {
-			s.Events = mem.Events
-		}
-	}
+	s.FillMemoryDefaults()
 	o.eng.Runner = r
 	e, err := engine.New(o.eng)
 	if err != nil {

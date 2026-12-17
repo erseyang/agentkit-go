@@ -12,7 +12,7 @@ import (
 
 	agentkit "go.qbxhub.com/agentkit-go"
 	"go.qbxhub.com/agentkit-go/agenttest"
-	"go.qbxhub.com/agentkit-go/domain/conversation"
+	"go.qbxhub.com/agentkit-go/core/conversation"
 )
 
 type addArgs struct {

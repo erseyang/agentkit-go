@@ -21,7 +21,7 @@ import (
 	agentkit "go.qbxhub.com/agentkit-go"
 	"go.qbxhub.com/agentkit-go/adapter/slogobs"
 	"go.qbxhub.com/agentkit-go/agenttest"
-	"go.qbxhub.com/agentkit-go/domain/conversation"
+	"go.qbxhub.com/agentkit-go/core/conversation"
 	"go.qbxhub.com/agentkit-go/examples/internal/exampleutil"
 )
 

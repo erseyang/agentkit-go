@@ -7,7 +7,7 @@ import (
 	"context"
 	"log/slog"
 
-	"go.qbxhub.com/agentkit-go/domain/run"
+	"go.qbxhub.com/agentkit-go/core/run"
 	"go.qbxhub.com/agentkit-go/port"
 )
 

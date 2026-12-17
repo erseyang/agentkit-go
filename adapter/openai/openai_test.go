@@ -12,8 +12,8 @@ import (
 	"testing"
 	"time"
 
-	"go.qbxhub.com/agentkit-go/domain/capability"
-	"go.qbxhub.com/agentkit-go/domain/conversation"
+	"go.qbxhub.com/agentkit-go/core/capability"
+	"go.qbxhub.com/agentkit-go/core/conversation"
 	"go.qbxhub.com/agentkit-go/port"
 )
 

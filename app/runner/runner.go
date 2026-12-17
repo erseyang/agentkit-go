@@ -19,10 +19,10 @@ import (
 	"sync"
 	"time"
 
-	"go.qbxhub.com/agentkit-go/domain/approval"
-	"go.qbxhub.com/agentkit-go/domain/capability"
-	"go.qbxhub.com/agentkit-go/domain/conversation"
-	"go.qbxhub.com/agentkit-go/domain/run"
+	"go.qbxhub.com/agentkit-go/core/approval"
+	"go.qbxhub.com/agentkit-go/core/capability"
+	"go.qbxhub.com/agentkit-go/core/conversation"
+	"go.qbxhub.com/agentkit-go/core/run"
 	"go.qbxhub.com/agentkit-go/internal/schema"
 	"go.qbxhub.com/agentkit-go/port"
 )
@@ -68,7 +68,7 @@ type Request struct {
 	// Budget 为调用树共享预算；为空时按 Config.Budget 新建。子 Agent 传入父预算。
 	Budget *run.CallBudget
 	// Approvals 保存风控要求的审批单；为空时需审批的调用直接报错。
-	Approvals approval.ApprovalRepository
+	Approvals approval.Repository
 	// OnPending 在某一步新产生 Sync 待审项后被调用（在执行协程内，不并发）。
 	OnPending func(ctx context.Context)
 }

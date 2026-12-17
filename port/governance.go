@@ -4,10 +4,10 @@ import (
 	"context"
 	"time"
 
-	"go.qbxhub.com/agentkit-go/domain/approval"
-	"go.qbxhub.com/agentkit-go/domain/capability"
-	"go.qbxhub.com/agentkit-go/domain/conversation"
-	"go.qbxhub.com/agentkit-go/domain/run"
+	"go.qbxhub.com/agentkit-go/core/approval"
+	"go.qbxhub.com/agentkit-go/core/capability"
+	"go.qbxhub.com/agentkit-go/core/conversation"
+	"go.qbxhub.com/agentkit-go/core/run"
 )
 
 // VerdictKind 是风控裁决结果。
@@ -33,18 +33,6 @@ type PolicyEngine interface {
 	CanUse(ctx context.Context, p run.Principal, tool capability.ToolSpec, kind capability.ActionKind) bool
 	// Evaluate 事中复核：对具体调用参数裁决放行 / 拒绝 / 需要审批。
 	Evaluate(ctx context.Context, p run.Principal, call conversation.ToolCall, kind capability.ActionKind) (Verdict, error)
-}
-
-// EventSink 保存带序号的运行事件，支持断线后按序号续读。
-//
-// 序号在同一 RunID 内从 1 开始单调递增、无空洞。实现必须并发安全。
-type EventSink interface {
-	// Append 写入事件并分配序号，返回写入后的事件（含 Seq）。
-	Append(ctx context.Context, ev run.Event) (run.Event, error)
-	// Read 不阻塞地返回 afterSeq 之后最多 limit 条事件（limit <= 0 表示不限）。
-	Read(ctx context.Context, runID string, afterSeq uint64, limit int) ([]run.Event, error)
-	// Wait 阻塞直到 runID 出现序号大于 afterSeq 的事件，或 ctx 结束。
-	Wait(ctx context.Context, runID string, afterSeq uint64) error
 }
 
 // Observer 接收领域事件投影出的技术指标 / 链路。实现必须并发安全且不阻塞。

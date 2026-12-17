@@ -1,5 +1,5 @@
 // Package port 定义六边形架构的端口（接口）。适配器（adapter / contrib）实现它们，
-// 应用层（app）只依赖它们。本包只依赖标准库与 domain。
+// 应用层（app）只依赖它们。本包只依赖标准库与 core。
 package port
 
 import (
@@ -7,8 +7,8 @@ import (
 	"encoding/json"
 	"iter"
 
-	"go.qbxhub.com/agentkit-go/domain/capability"
-	"go.qbxhub.com/agentkit-go/domain/conversation"
+	"go.qbxhub.com/agentkit-go/core/capability"
+	"go.qbxhub.com/agentkit-go/core/conversation"
 )
 
 // ResponseFormat 要求模型按 JSON Schema 输出（原生 json_schema 模式）。

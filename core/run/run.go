@@ -2,12 +2,11 @@
 package run
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"time"
 
-	"go.qbxhub.com/agentkit-go/domain/conversation"
+	"go.qbxhub.com/agentkit-go/core/conversation"
 )
 
 // Status 是 Run 的生命周期状态。
@@ -132,17 +131,4 @@ func (r *Run) Suspend(cp *Checkpoint, now time.Time) error {
 	}
 	r.Checkpoint = cp
 	return nil
-}
-
-// RunRepository 是 Run 聚合的仓储端口。实现必须返回副本，避免调用方共享内部状态。
-type RunRepository interface {
-	// Create 保存新运行；ID 已存在时返回 ErrAlreadyExists。
-	Create(ctx context.Context, r *Run) error
-	Get(ctx context.Context, id string) (*Run, error)
-	// Save 以 expectedVersion 做 CAS 写入：存储中的版本必须等于 expectedVersion，
-	// 不符时返回 ErrVersionConflict。版本号由聚合方法推进。
-	Save(ctx context.Context, r *Run, expectedVersion int64) error
-	// ClaimForResume 原子地把 waiting 状态、版本为 expectedVersion 的 Run 抢占为 running
-	// 并返回抢占后的副本。只有一个调用者能成功，其余返回 ErrVersionConflict。
-	ClaimForResume(ctx context.Context, id string, expectedVersion int64) (*Run, error)
 }

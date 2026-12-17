@@ -4,7 +4,7 @@ import (
 	"context"
 	"iter"
 
-	"go.qbxhub.com/agentkit-go/domain/speech"
+	"go.qbxhub.com/agentkit-go/core/speech"
 )
 
 // Transcriber 是实时流式转写端口。

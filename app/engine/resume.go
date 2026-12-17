@@ -9,10 +9,10 @@ import (
 	"time"
 
 	"go.qbxhub.com/agentkit-go/app/runner"
-	"go.qbxhub.com/agentkit-go/domain/approval"
-	"go.qbxhub.com/agentkit-go/domain/capability"
-	"go.qbxhub.com/agentkit-go/domain/conversation"
-	"go.qbxhub.com/agentkit-go/domain/run"
+	"go.qbxhub.com/agentkit-go/core/approval"
+	"go.qbxhub.com/agentkit-go/core/capability"
+	"go.qbxhub.com/agentkit-go/core/conversation"
+	"go.qbxhub.com/agentkit-go/core/run"
 	"go.qbxhub.com/agentkit-go/internal/schema"
 )
 
@@ -148,7 +148,7 @@ func (e *Engine) prepareResume(ctx context.Context, stores Stores, runID string,
 }
 
 // loadApprovals 读取审批单，并把超过 TTL 的待审单置为 expired。
-func loadApprovals(ctx context.Context, repo approval.ApprovalRepository, ids []string) ([]*approval.Approval, error) {
+func loadApprovals(ctx context.Context, repo approval.Repository, ids []string) ([]*approval.Approval, error) {
 	out := make([]*approval.Approval, 0, len(ids))
 	now := time.Now()
 	for _, id := range ids {

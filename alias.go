@@ -2,10 +2,10 @@ package agentkit
 
 import (
 	"go.qbxhub.com/agentkit-go/app/engine"
-	"go.qbxhub.com/agentkit-go/domain/approval"
-	"go.qbxhub.com/agentkit-go/domain/capability"
-	"go.qbxhub.com/agentkit-go/domain/conversation"
-	"go.qbxhub.com/agentkit-go/domain/run"
+	"go.qbxhub.com/agentkit-go/core/approval"
+	"go.qbxhub.com/agentkit-go/core/capability"
+	"go.qbxhub.com/agentkit-go/core/conversation"
+	"go.qbxhub.com/agentkit-go/core/run"
 	"go.qbxhub.com/agentkit-go/port"
 )
 
@@ -56,14 +56,14 @@ type (
 	PolicyEngine        = port.PolicyEngine
 	Observer            = port.Observer
 	Verdict             = port.Verdict
-	EventSink           = port.EventSink
+	EventSink           = run.EventSink
 	AuditLogger         = port.AuditLogger
 	AuditEntry          = port.AuditEntry
 	Redactor            = port.Redactor
 	PrincipalCodec      = port.PrincipalCodec
 	AdmissionController = port.AdmissionController
-	RunRepository       = run.RunRepository
-	ApprovalRepository  = approval.ApprovalRepository
+	RunRepository       = run.Repository
+	ApprovalRepository  = approval.Repository
 	SessionRepository   = conversation.SessionRepository
 )
 

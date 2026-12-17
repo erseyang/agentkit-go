@@ -8,8 +8,8 @@ import (
 	"strings"
 
 	"go.qbxhub.com/agentkit-go/app/engine"
-	"go.qbxhub.com/agentkit-go/domain/conversation"
-	"go.qbxhub.com/agentkit-go/domain/run"
+	"go.qbxhub.com/agentkit-go/core/conversation"
+	"go.qbxhub.com/agentkit-go/core/run"
 	"go.qbxhub.com/agentkit-go/internal/schema"
 	"go.qbxhub.com/agentkit-go/port"
 )

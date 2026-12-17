@@ -10,8 +10,8 @@ import (
 	"time"
 
 	agentkit "go.qbxhub.com/agentkit-go"
-	"go.qbxhub.com/agentkit-go/adapter/memory"
 	"go.qbxhub.com/agentkit-go/agenttest"
+	"go.qbxhub.com/agentkit-go/core/conversation"
 )
 
 type task struct {
@@ -140,7 +140,7 @@ func TestSubAgentSharesBudget(t *testing.T) {
 
 func TestSessionHistoryAndWaitingGuard(t *testing.T) {
 	ctx := context.Background()
-	store := memory.NewStore()
+	sessions := conversation.NewMemorySessionRepository()
 	var rf refunds
 	llm := agenttest.NewMockScriptedLLM(
 		agenttest.TextReply("你好"),
@@ -150,7 +150,7 @@ func TestSessionHistoryAndWaitingGuard(t *testing.T) {
 	)
 	ag := mustAgent(t, "support", agentkit.WithLLM(llm), agentkit.WithTools(rf.tool(agentkit.BlockOnApproval())),
 		agentkit.WithPolicy(approveTool("refund", agentkit.ApprovalSync)),
-		agentkit.WithStores(agentkit.Stores{Sessions: store.Sessions}))
+		agentkit.WithStores(agentkit.Stores{Sessions: sessions}))
 
 	if _, err := ag.Run(ctx, agentkit.RunRequest{SessionID: "s1", Input: "嗨"}); err != nil {
 		t.Fatal(err)
@@ -175,7 +175,7 @@ func TestSessionHistoryAndWaitingGuard(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	s, _ := store.Sessions.Get(ctx, "s1")
+	s, _ := sessions.Get(ctx, "s1")
 	if len(s.Turns) != 3 || s.WaitingRunID != "" {
 		t.Fatalf("session = %+v", s)
 	}

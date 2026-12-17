@@ -19,23 +19,24 @@ if [ -n "$ext" ]; then
   fail=1
 fi
 
-# 3. 分层规则：domain ← port ← app ← adapter / contrib（只检查非测试导入）。
+# 3. 分层规则：core ← port ← app ← adapter / contrib（只检查非测试导入）。
+#    core/* 下每个业务包内聚领域对象、仓储接口与内存实现，只能依赖 core 与 internal。
 #    pkgprefix | 允许依赖的本模块前缀（空格分隔）
 rules=(
-  "${MOD}/domain/|${MOD}/domain/"
-  "${MOD}/port|${MOD}/domain/"
-  "${MOD}/internal/|${MOD}/internal/ ${MOD}/domain/"
-  "${MOD}/app/|${MOD}/app/ ${MOD}/port ${MOD}/domain/ ${MOD}/internal/"
+  "${MOD}/core/|${MOD}/core/ ${MOD}/internal/"
+  "${MOD}/port/|${MOD}/core/"
+  "${MOD}/internal/|${MOD}/internal/"
+  "${MOD}/app/|${MOD}/app/ ${MOD}/port/ ${MOD}/core/ ${MOD}/internal/"
 )
 while read -r pkg imports; do
   for rule in "${rules[@]}"; do
     prefix=${rule%%|*}; allowed=${rule#*|}
-    [[ "$pkg" == "$prefix"* || "$pkg" == "${prefix%/}" ]] || continue
+    [[ "$pkg/" == "$prefix"* ]] || continue
     for imp in $imports; do
       [[ "$imp" == "$MOD"* ]] || continue
       ok=0
       for a in $allowed; do
-        [[ "$imp" == "$a"* || "$imp" == "${a%/}" ]] && ok=1
+        [[ "$imp/" == "${a%/}/"* ]] && ok=1
       done
       if [ $ok -eq 0 ]; then
         echo "FAIL: $pkg must not import $imp"

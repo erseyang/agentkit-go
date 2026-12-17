@@ -10,8 +10,8 @@ import (
 
 	"go.qbxhub.com/agentkit-go/app/projection"
 	"go.qbxhub.com/agentkit-go/app/runner"
-	"go.qbxhub.com/agentkit-go/domain/conversation"
-	"go.qbxhub.com/agentkit-go/domain/run"
+	"go.qbxhub.com/agentkit-go/core/conversation"
+	"go.qbxhub.com/agentkit-go/core/run"
 	"go.qbxhub.com/agentkit-go/port"
 )
 

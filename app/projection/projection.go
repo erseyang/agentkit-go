@@ -10,14 +10,14 @@ import (
 	"strings"
 	"time"
 
-	"go.qbxhub.com/agentkit-go/domain/run"
+	"go.qbxhub.com/agentkit-go/core/run"
 	"go.qbxhub.com/agentkit-go/port"
 )
 
 // Projector 投影一个运行的事件。并发安全（只要各出口并发安全）。
 type Projector struct {
-	Sink      port.EventSink // 必填
-	Observer  port.Observer  // 可选
+	Sink      run.EventSink // 必填
+	Observer  port.Observer // 可选
 	Audit     port.AuditLogger
 	Redactor  port.Redactor // 为空时使用 DefaultRedactor
 	Principal run.Principal // 写入审计的发起人

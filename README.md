@@ -4,7 +4,7 @@
 
 - Module：`go.qbxhub.com/agentkit-go`（根包 `package agentkit`）
 - 根模块**零第三方依赖**，需要外部依赖的适配器拆分到 `contrib/*` 独立子模块
-- 轻量 DDD + 六边形架构：`domain` ← `port` ← `app` ← `adapter / contrib`
+- 按业务分包的轻量 DDD：`core/` 下每个业务包内聚领域对象、仓储接口与内存实现，依赖方向为 `core` ← `port` ← `app` ← `adapter / contrib`
 
 ## 快速上手
 
@@ -45,18 +45,21 @@ err = ag.Resume(ctx, runID) // Sync 审批全部决策后恢复，事件续写�
 
 子 Agent 用 `agentkit.AsSubAgentTool(child, "描述")` 挂到主控上，完整流程见 [examples/multi_agent_approval](examples/multi_agent_approval/main.go)。
 
-运行实体默认保存在进程内存（`adapter/memory`）。多副本部署时，用 `WithStores` 换成共享存储，主从 Agent 树要使用同一组存储。
+运行实体默认保存在进程内存（各业务包内的 `Memory*` 实现）。多副本部署时，用 `WithStores` 换成共享存储，主从 Agent 树要使用同一组存储。
 
 ## 目录结构
 
 | 目录 | 说明 |
 | :--- | :--- |
 | `agentkit.go` / `alias.go` / `tool.go` / `structured.go` | 门面：`New`、`Option`、`RunStream` / `Run`、`Start` / `Subscribe`、`Decide` / `Resume` / `Cancel`、`AsSubAgentTool`、`NewTool`、`Generate[T]` 与类型别名 |
-| `domain/` | 纯标准库领域模型：`run`、`approval`、`conversation`、`capability`、`speech` |
-| `port/` | 端口：`LLM`、`Transcriber`、`PolicyEngine`、`EventSink`、`Observer`、`AuditLogger` 等 |
+| `core/run/` | 运行上下文：`Run` 聚合与状态机、事件、共享预算；`Repository` / `EventSink` 接口及 `MemoryRepository` / `MemoryEventSink` |
+| `core/approval/` | 审批上下文：`Approval` 聚合（Sync / Async、TTL、执行结果）；`Repository` 接口及 `MemoryRepository` |
+| `core/conversation/` | 会话上下文：多模态 `Message`、`Session` 轮次与等待标记；`SessionRepository` 接口及 `MemorySessionRepository` |
+| `core/capability/` / `core/speech/` | 工具 / Skill 定义；语音转写领域模型与说话人对齐 |
+| `port/` | 外部能力端口：`LLM`、`Transcriber`、`PolicyEngine`、`Observer`、`AuditLogger`、`Redactor`、`PrincipalCodec` 等 |
 | `app/` | 应用用例：`runner`（ReAct 循环、审批单创建、`wait_for_approvals`）、`engine`（运行生命周期、续读、审批恢复、子 Agent、会话）、`projection`（事件 → 事件流 / 审计 / 观测） |
-| `adapter/` | 零依赖适配器：`openai`（OpenAI 兼容流式接口，含 Ollama）、`memory`（仓储与事件流内存实现）、`slogobs` |
-| `internal/` | `schema`（反射推导 JSON Schema） |
+| `adapter/` | 零依赖适配器：`openai`（OpenAI 兼容流式接口，含 Ollama）、`slogobs` |
+| `internal/` | `schema`（反射推导 JSON Schema）、`clone`（内存实现共用的深拷贝） |
 | `agenttest/` | 测试替身：`MockScriptedLLM` 等 |
 | `examples/` | 示例程序 |
 | `scripts/check_deps.sh` | CI 门禁：零依赖 + 分层依赖方向 |
@@ -68,7 +71,7 @@ err = ag.Resume(ctx, runID) // Sync 审批全部决策后恢复，事件续写�
 | 里程碑 | 状态 |
 | :--- | :--- |
 | M1 最小可用内核 | 已完成：多模态消息模型、Schema 推导与校验（工具参数、`Generate[T]` 输出）、ReAct 循环（并发工具 / 共享预算 / 错误熔断）、OpenAI 兼容流式适配器、`CanUse` 权限过滤、`slogobs`、`MockScriptedLLM`；对真实模型的验证见 `make ollama-test` |
-| M1.5 语音转写 | `domain/speech`、`AlignSpeakers` 与转写端口已就绪；音频重采样、转写会话层、千问适配器待开发 |
+| M1.5 语音转写 | `core/speech`、`AlignSpeakers` 与转写端口已就绪；音频重采样、转写会话层、千问适配器待开发 |
 | M2 运行实体与审批 | 已完成：Run / Approval / Session 仓储与内存实现（乐观锁、CAS 抢占）、`Start` / `Subscribe` 序号续读与心跳、`AsSubAgentTool`、Async / Sync 双模审批（`wait_for_approvals`、`PrincipalCodec`、改参复核、`BeforeResume`、TTL 过期）、事件统一投影到事件流 / `AuditLogger`（`Redactor` 脱敏）/ `Observer` |
 | M3 上下文与 Skill | 待开发：动静分离组装、三级压缩、版本化 Skill 与 `load_skill` |
 | M4 生态与质量 | 待开发：`contrib/*` 子模块（OpenAI 语音、SQL、沙箱、OTel、MCP、评测） |

@@ -14,7 +14,7 @@ import (
 	"strings"
 	"time"
 
-	"go.qbxhub.com/agentkit-go/domain/conversation"
+	"go.qbxhub.com/agentkit-go/core/conversation"
 	"go.qbxhub.com/agentkit-go/port"
 )
 

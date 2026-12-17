@@ -3,7 +3,7 @@ package run
 import (
 	"time"
 
-	"go.qbxhub.com/agentkit-go/domain/conversation"
+	"go.qbxhub.com/agentkit-go/core/conversation"
 )
 
 // EventType 是领域事件类型。

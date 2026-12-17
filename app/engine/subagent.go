@@ -9,9 +9,9 @@ import (
 
 	"go.qbxhub.com/agentkit-go/app/projection"
 	"go.qbxhub.com/agentkit-go/app/runner"
-	"go.qbxhub.com/agentkit-go/domain/capability"
-	"go.qbxhub.com/agentkit-go/domain/conversation"
-	"go.qbxhub.com/agentkit-go/domain/run"
+	"go.qbxhub.com/agentkit-go/core/capability"
+	"go.qbxhub.com/agentkit-go/core/conversation"
+	"go.qbxhub.com/agentkit-go/core/run"
 )
 
 // subAgentTool 把一个 Engine 挂成父 Agent 的工具（主从委托）。
