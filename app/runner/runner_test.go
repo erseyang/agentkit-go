@@ -238,7 +238,7 @@ func TestPolicyFilteringAndVerdicts(t *testing.T) {
 	for _, s := range llm.Requests()[0].Tools {
 		names = append(names, s.Name)
 	}
-	if strings.Join(names, ",") != "a_open,b_write" {
+	if strings.Join(names, ",") != "a_open,b_write,"+runner.WaitToolName {
 		t.Errorf("visible tools = %v", names)
 	}
 	res := results(evs)
@@ -530,41 +530,5 @@ func TestBreakMidStreamStopsLLM(t *testing.T) {
 	case <-stopped:
 	case <-time.After(time.Second):
 		t.Fatal("LLM stream not stopped after break")
-	}
-}
-
-type recordingObserver struct {
-	mu  sync.Mutex
-	evs []run.Event
-}
-
-func (o *recordingObserver) OnEvent(_ context.Context, ev run.Event) {
-	o.mu.Lock()
-	o.evs = append(o.evs, ev)
-	o.mu.Unlock()
-}
-
-// Observer 看到的事件与消费端完全一致（含失败事件）。
-func TestObserverSeesSameEvents(t *testing.T) {
-	for _, tc := range []struct {
-		name  string
-		reply agenttest.Reply
-	}{
-		{"completed", agenttest.TextReply("a", "b")},
-		{"failed", agenttest.Reply{Err: errors.New("boom")}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			obs := &recordingObserver{}
-			r := newRunner(t, runner.Config{LLM: agenttest.NewMockScriptedLLM(tc.reply), Observer: obs})
-			evs, _ := drain(r, context.Background(), runner.Request{Messages: userMsg("x")})
-			if len(evs) != len(obs.evs) {
-				t.Fatalf("consumer %d events, observer %d", len(evs), len(obs.evs))
-			}
-			for i := range evs {
-				if evs[i].Seq != obs.evs[i].Seq || evs[i].Type != obs.evs[i].Type {
-					t.Errorf("event %d differs: %+v vs %+v", i, evs[i], obs.evs[i])
-				}
-			}
-		})
 	}
 }

@@ -3,11 +3,13 @@ package agentkit
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 
-	"go.qbxhub.com/agentkit-go/app/runner"
+	"go.qbxhub.com/agentkit-go/app/engine"
 	"go.qbxhub.com/agentkit-go/domain/conversation"
+	"go.qbxhub.com/agentkit-go/domain/run"
 	"go.qbxhub.com/agentkit-go/internal/schema"
 	"go.qbxhub.com/agentkit-go/port"
 )
@@ -46,10 +48,13 @@ func Generate[T any](ctx context.Context, a *Agent, req RunRequest, opts ...Gene
 		return zero, err
 	}
 
-	msgs := req.messages()
-	rreq := runner.Request{Principal: req.Principal}
+	if req.SessionID != "" {
+		return zero, errors.New("agentkit: Generate does not support SessionID; pass History instead")
+	}
+	msgs := append(append([]Message(nil), req.History...), req.input()...)
+	sreq := engine.StartRequest{Principal: req.Principal}
 	if a.runner.Config().LLM.Capabilities().NativeJSONSchema {
-		rreq.ResponseFormat = &port.ResponseFormat{Name: o.name, Schema: sch, Strict: schema.StrictCompatible(sch)}
+		sreq.ResponseFormat = &port.ResponseFormat{Name: o.name, Schema: sch, Strict: schema.StrictCompatible(sch)}
 	} else {
 		msgs = append(msgs, conversation.NewText(conversation.RoleUser,
 			"请只输出一个符合下列 JSON Schema 的 JSON 对象，不要输出任何其他文字：\n"+string(sch)))
@@ -57,10 +62,13 @@ func Generate[T any](ctx context.Context, a *Agent, req RunRequest, opts ...Gene
 
 	var lastErr error
 	for attempt := 0; attempt <= o.maxRetries; attempt++ {
-		rreq.Messages = msgs
-		res, err := collect(a.runner.Stream(ctx, rreq))
+		sreq.History = msgs
+		res, err := collect(a.engine.Stream(ctx, sreq))
 		if err != nil {
 			return zero, err
+		}
+		if res.Status != run.StatusCompleted {
+			return zero, fmt.Errorf("agentkit: structured output: run is %s, waiting for approvals %v", res.Status, res.ApprovalIDs)
 		}
 		text := res.Text()
 		raw := []byte(extractJSON(text))

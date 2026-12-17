@@ -28,6 +28,15 @@ type CallBudget struct {
 // NewCallBudget 创建共享预算。
 func NewCallBudget(b Budget) *CallBudget { return &CallBudget{limits: b} }
 
+// RestoreCallBudget 按已用量恢复预算（挂起恢复时使用）。
+func RestoreCallBudget(limits, used Budget) *CallBudget {
+	c := &CallBudget{limits: limits}
+	c.steps.Store(int64(used.MaxSteps))
+	c.tokens.Store(int64(used.MaxTokens))
+	c.toolCalls.Store(int64(used.MaxToolCalls))
+	return c
+}
+
 // Limits 返回预算上限。
 func (c *CallBudget) Limits() Budget { return c.limits }
 

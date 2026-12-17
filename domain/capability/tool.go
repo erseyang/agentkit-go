@@ -27,6 +27,23 @@ type ToolResponse struct {
 	Content string
 	// Untrusted 标记内容来自外部不可信数据，框架会加定界包裹以防间接 Prompt 注入。
 	Untrusted bool
+	// Pending 非空表示真实结果被延迟（如子 Agent 挂起等待审批）；
+	// Content 此时是交给模型的占位结果。
+	Pending *Pending
+}
+
+// Pending 描述一个延迟的工具结果。
+type Pending struct {
+	// ApprovalIDs 是拿到真实结果前必须决策的审批单。
+	ApprovalIDs []string
+	// ChildRunID 是挂起的子运行，恢复时交给工具的 Resumer 继续。
+	ChildRunID string
+}
+
+// Resumer 由能产生延迟结果的工具实现（如子 Agent 工具）。
+// 父运行恢复时，框架调用它取回真实结果；返回值仍可带 Pending 表示继续等待。
+type Resumer interface {
+	ResumePending(ctx context.Context, p Pending) (ToolResponse, error)
 }
 
 // ToolSpec 是向模型暴露的工具描述。
@@ -43,7 +60,8 @@ type Tool interface {
 	Call(ctx context.Context, args json.RawMessage) (ToolResponse, error)
 }
 
-// ApprovalBlocker 由需要强制阻塞等待审批结果的工具实现（BlockOnApproval，M2）。
+// ApprovalBlocker 由需要强制阻塞等待审批结果的工具实现（BlockOnApproval）：
+// 该工具触发 Sync 审批后，运行在本步结束时直接挂起，不再让模型继续推理。
 type ApprovalBlocker interface {
 	BlockOnApproval() bool
 }
@@ -52,6 +70,9 @@ type ApprovalBlocker interface {
 type CallInfo struct {
 	RunID      string
 	ToolCallID string
+	// Approver 是批准本次调用的审批人；未经审批的调用为空。
+	// 执行权限仍按发起人身份，审批人只用于审计。
+	Approver string
 }
 
 // IdempotencyKey 返回 run_id + tool_call_id，业务写操作用它防重。

@@ -56,7 +56,22 @@ func PrintEvents(events iter.Seq2[agentkit.StreamEvent, error]) (string, error) 
 		}
 		switch ev.Type {
 		case agentkit.EventRunStarted:
-			fmt.Printf("  ▶ run %s 开始\n", ev.RunID[:8])
+			fmt.Printf("  ▶ run %s 开始（%s）\n", short(ev.RunID), ev.Agent)
+		case agentkit.EventRunResumed:
+			fmt.Printf("  ▶ run %s 恢复执行\n", short(ev.RunID))
+		case agentkit.EventApprovalRequested:
+			fmt.Printf("  ⏸ [%s] %s 需要%s审批：%s\n", ev.Agent, ev.ToolCall.Name, modeName(ev.ApprovalMode), short(ev.ApprovalID))
+		case agentkit.EventApprovalDecided:
+			fmt.Printf("  ✍ 审批 %s 已由 %s 决策\n", short(ev.ApprovalID), ev.Approver)
+		case agentkit.EventRunWaiting:
+			if ev.Message != nil && ev.Message.Text() != "" {
+				fmt.Printf("  🤖 %s\n", ev.Message.Text())
+			}
+			fmt.Printf("  ⏸ 运行挂起，等待审批 %v\n", shortAll(ev.ApprovalIDs))
+		case agentkit.EventRunCancelled:
+			fmt.Println("  ■ 已取消")
+		case agentkit.EventRunExpired:
+			fmt.Println("  ■ 审批已过期")
 		case agentkit.EventReasoningDelta:
 			fmt.Printf("  💭 %s\n", ev.Delta)
 		case agentkit.EventTextDelta:
@@ -73,13 +88,39 @@ func PrintEvents(events iter.Seq2[agentkit.StreamEvent, error]) (string, error) 
 			if ev.ToolResult.IsError {
 				mark = "✗"
 			}
-			fmt.Printf("  %s [step %d] %s → %s\n", mark, ev.Step, ev.ToolResult.Name, oneLine(ev.ToolResult.Content))
+			via := ""
+			if ev.Approver != "" {
+				via = "（审批后执行）"
+			}
+			fmt.Printf("  %s %s%s → %s\n", mark, ev.ToolResult.Name, via, oneLine(ev.ToolResult.Content))
 		case agentkit.EventRunCompleted:
 			fmt.Printf("  ■ 完成，共 %d 步，tokens: prompt=%d completion=%d\n",
 				ev.Step, ev.Usage.PromptTokens, ev.Usage.CompletionTokens)
 		}
 	}
 	return text.String(), nil
+}
+
+func short(id string) string {
+	if len(id) > 8 {
+		return id[:8]
+	}
+	return id
+}
+
+func shortAll(ids []string) []string {
+	out := make([]string, len(ids))
+	for i, id := range ids {
+		out[i] = short(id)
+	}
+	return out
+}
+
+func modeName(mode string) string {
+	if mode == string(agentkit.ApprovalSync) {
+		return "同步"
+	}
+	return "异步"
 }
 
 func oneLine(s string) string {

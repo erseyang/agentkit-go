@@ -2,25 +2,34 @@
 //
 // 调用方只需导入本包（以及所需的 adapter），内部的 domain / port / app 分层
 // 通过类型别名重导出，见 alias.go。
+//
+// 运行实体默认保存在进程内存（adapter/memory），开箱即用；多副本部署时用
+// WithStores 换成共享存储实现，同一棵主从 Agent 树应使用同一组存储。
 package agentkit
 
 import (
 	"context"
 	"errors"
 	"iter"
+	"time"
 
+	"go.qbxhub.com/agentkit-go/adapter/memory"
+	"go.qbxhub.com/agentkit-go/app/engine"
 	"go.qbxhub.com/agentkit-go/app/runner"
 	"go.qbxhub.com/agentkit-go/domain/conversation"
+	"go.qbxhub.com/agentkit-go/domain/run"
 )
 
 // Agent 是无状态的 Agent 单例，可被多个请求并发复用。
 type Agent struct {
 	name   string
 	runner *runner.Runner
+	engine *engine.Engine
 }
 
 type options struct {
 	cfg runner.Config
+	eng engine.Config
 }
 
 // Option 配置 Agent。
@@ -40,17 +49,54 @@ func WithTools(tools ...Tool) Option {
 	return func(o *options) { o.cfg.Tools = append(o.cfg.Tools, tools...) }
 }
 
-// WithBudget 设置每次运行的共享预算。
+// WithBudget 设置每次运行的共享预算（子 Agent 共用父运行的预算）。
 func WithBudget(b Budget) Option { return func(o *options) { o.cfg.Budget = b } }
 
-// WithPolicy 设置权限风控引擎。
+// WithPolicy 设置权限风控引擎。设置后模型可使用内置的 wait_for_approvals 工具。
 func WithPolicy(p PolicyEngine) Option { return func(o *options) { o.cfg.Policy = p } }
 
 // WithObserver 设置观测器（如 adapter/slogobs）。
-func WithObserver(obs Observer) Option { return func(o *options) { o.cfg.Observer = obs } }
+func WithObserver(obs Observer) Option { return func(o *options) { o.eng.Observer = obs } }
 
 // WithMaxParallelTools 设置单步内工具并发上限。
 func WithMaxParallelTools(n int) Option { return func(o *options) { o.cfg.MaxParallelTools = n } }
+
+// Stores 是运行实体的存储。字段为空时使用内存实现。
+type Stores = engine.Stores
+
+// WithStores 设置运行、审批、会话与事件存储（为空的字段使用内存实现）。
+func WithStores(s Stores) Option { return func(o *options) { o.eng.Stores = s } }
+
+// WithAuditLogger 设置审计日志；审计内容经 Redactor 脱敏（默认屏蔽常见凭证字段）。
+func WithAuditLogger(l AuditLogger) Option { return func(o *options) { o.eng.Audit = l } }
+
+// WithRedactor 设置审计脱敏器。
+func WithRedactor(r Redactor) Option { return func(o *options) { o.eng.Redactor = r } }
+
+// WithPrincipalCodec 设置发起人身份的编码方式（如签名 / 加密），默认明文 JSON。
+func WithPrincipalCodec(c PrincipalCodec) Option { return func(o *options) { o.eng.Codec = c } }
+
+// WithAdmission 设置运行准入控制（并发配额、限流）。
+func WithAdmission(a AdmissionController) Option { return func(o *options) { o.eng.Admission = a } }
+
+// WithApprovalTTL 设置审批单有效期（默认 24 小时）。
+func WithApprovalTTL(d time.Duration) Option { return func(o *options) { o.cfg.ApprovalTTL = d } }
+
+// WithBeforeResume 设置批准后、执行前的校验钩子，用于确认等待期间外部数据没有变化。
+func WithBeforeResume(f func(ctx context.Context, info BeforeResumeInfo) error) Option {
+	return func(o *options) { o.eng.BeforeResume = f }
+}
+
+// WithRunTimeout 设置后台运行（Start / Resume）的超时，默认 10 分钟。
+func WithRunTimeout(d time.Duration) Option { return func(o *options) { o.eng.RunTimeout = d } }
+
+// WithHeartbeat 设置 Subscribe 的心跳间隔，默认 15 秒。
+func WithHeartbeat(d time.Duration) Option { return func(o *options) { o.eng.Heartbeat = d } }
+
+// WithAllowRunsWhileWaiting 允许会话在有运行挂起等待审批时继续发起新运行（默认拒绝）。
+func WithAllowRunsWhileWaiting() Option {
+	return func(o *options) { o.eng.AllowRunsWhileWaiting = true }
+}
 
 // New 创建 Agent。
 func New(name string, opts ...Option) (*Agent, error) {
@@ -62,53 +108,147 @@ func New(name string, opts ...Option) (*Agent, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Agent{name: name, runner: r}, nil
+	s := &o.eng.Stores
+	if s.Runs == nil || s.Approvals == nil || s.Sessions == nil || s.Events == nil {
+		mem := memory.NewStore()
+		if s.Runs == nil {
+			s.Runs = mem.Runs
+		}
+		if s.Approvals == nil {
+			s.Approvals = mem.Approvals
+		}
+		if s.Sessions == nil {
+			s.Sessions = mem.Sessions
+		}
+		if s.Events == nil {
+			s.Events = mem.Events
+		}
+	}
+	o.eng.Runner = r
+	e, err := engine.New(o.eng)
+	if err != nil {
+		return nil, err
+	}
+	return &Agent{name: name, runner: r, engine: e}, nil
 }
 
 // Name 返回 Agent 名称。
 func (a *Agent) Name() string { return a.name }
 
+// AsSubAgentTool 把子 Agent 挂成主控 Agent 的工具（工具名为子 Agent 名称）。
+//
+// 子 Agent 拥有独立上下文，只接收任务说明并返回最终结论；它与主控共享预算、
+// 发起人身份与存储。子 Agent 触发 Sync 审批时向主控返回 pending_approval 占位结果，
+// 兄弟子 Agent 照常执行；主控恢复时一并恢复子运行。
+func AsSubAgentTool(child *Agent, description string) Tool {
+	return child.engine.AsTool(child.name, description)
+}
+
 // RunRequest 是一次运行请求。
 type RunRequest struct {
+	// SessionID 非空时从会话加载历史，完成后把本轮作为一个 Turn 追加（乐观锁）。
 	SessionID string
 	Input     string        // 本轮文本输入
 	Parts     []ContentPart // 本轮多模态输入（与 Input 二选一或并用）
-	History   []Message     // M1：由调用方传入历史；M2 起可由 SessionRepository 加载
+	// History 由调用方自行维护的历史；与 SessionID 互斥。
+	History   []Message
 	Principal Principal
 }
 
-func (r RunRequest) messages() []Message {
-	msgs := append([]Message(nil), r.History...)
+func (r RunRequest) input() []Message {
 	parts := append([]ContentPart(nil), r.Parts...)
 	if r.Input != "" {
 		parts = append([]ContentPart{conversation.TextPart(r.Input)}, parts...)
 	}
-	if len(parts) > 0 {
-		msgs = append(msgs, Message{Role: conversation.RoleUser, Parts: parts})
+	if len(parts) == 0 {
+		return nil
 	}
-	return msgs
+	return []Message{{Role: conversation.RoleUser, Parts: parts}}
 }
 
-// RunStream 流式执行并推送事件。消费端可随时 break，资源会被完整释放。
-//
-// 运行与当前请求的 ctx 绑定：ctx 取消即停止运行。
-func (a *Agent) RunStream(ctx context.Context, req RunRequest) iter.Seq2[StreamEvent, error] {
-	return a.runner.Stream(ctx, runner.Request{Messages: req.messages(), Principal: req.Principal})
+func (r RunRequest) start() engine.StartRequest {
+	return engine.StartRequest{SessionID: r.SessionID, History: r.History, Input: r.input(), Principal: r.Principal}
 }
+
+// RunStream 流式执行并推送事件，运行与 ctx 绑定：消费端 break 或 ctx 取消时运行被取消，
+// 资源完整释放。挂起等待审批时以 run_waiting 事件结束。
+//
+// 失败时最后一个事件为 run_failed 并携带原始错误（可用 errors.Is 判断）。
+func (a *Agent) RunStream(ctx context.Context, req RunRequest) iter.Seq2[StreamEvent, error] {
+	return a.engine.Stream(ctx, req.start())
+}
+
+// Start 在后台启动运行并立即返回 runID；运行不随 ctx 取消（受 WithRunTimeout 限制）。
+// 用 Subscribe 读取事件，断线后从最后收到的 Seq 续读。
+func (a *Agent) Start(ctx context.Context, req RunRequest) (string, error) {
+	return a.engine.Start(ctx, req.start())
+}
+
+// Subscribe 读取 runID 在 afterSeq 之后的事件，直到运行完成、失败、挂起、取消或过期；
+// 空闲时每 15 秒推送一个 heartbeat 事件。挂起的运行恢复后，从 run_waiting 的 Seq 再次订阅。
+func (a *Agent) Subscribe(ctx context.Context, runID string, afterSeq uint64) iter.Seq2[StreamEvent, error] {
+	return a.engine.Subscribe(ctx, runID, afterSeq)
+}
+
+// Decide 对审批单做出决策。Async 审批批准后立即以发起人身份执行工具；
+// Sync 审批只记录决策，全部决策后调用 Resume 继续运行。
+func (a *Agent) Decide(ctx context.Context, approvalID string, d Decision) (*Approval, error) {
+	return a.engine.Decide(ctx, approvalID, d)
+}
+
+// Resume 在后台恢复挂起的运行，事件续写在原事件流上。
+func (a *Agent) Resume(ctx context.Context, runID string) error {
+	return a.engine.Resume(ctx, runID)
+}
+
+// ResumeStream 恢复挂起的运行并推送后续事件，与 ctx 绑定（同 RunStream）。
+func (a *Agent) ResumeStream(ctx context.Context, runID string) iter.Seq2[StreamEvent, error] {
+	return a.engine.ResumeStream(ctx, runID)
+}
+
+// Cancel 取消运行（本实例上执行中或挂起中的运行）。
+func (a *Agent) Cancel(ctx context.Context, runID string) error { return a.engine.Cancel(ctx, runID) }
+
+// GetRun 读取运行记录。
+func (a *Agent) GetRun(ctx context.Context, runID string) (*RunRecord, error) {
+	return a.engine.GetRun(ctx, runID)
+}
+
+// GetApproval 读取审批单。
+func (a *Agent) GetApproval(ctx context.Context, id string) (*Approval, error) {
+	return a.engine.GetApproval(ctx, id)
+}
+
+// ListApprovals 列出运行（含其子 Agent 运行）的审批单。
+func (a *Agent) ListApprovals(ctx context.Context, runID string) ([]*Approval, error) {
+	return a.engine.ListApprovals(ctx, runID)
+}
+
+// Shutdown 等待本实例上的后台运行结束；ctx 到期时取消剩余运行。
+func (a *Agent) Shutdown(ctx context.Context) error { return a.engine.Shutdown(ctx) }
 
 // Result 是一次阻塞运行的结果。
 type Result struct {
-	RunID   string
+	RunID string
+	// Status 为 completed，或挂起时为 waiting（此时 Message 是阶段性结论）。
+	Status  RunStatus
 	Message Message
 	Usage   Usage
+	// ApprovalIDs 是挂起时恢复前必须决策的审批单。
+	ApprovalIDs []string
 }
 
 // Text 返回最终回复文本。
 func (r *Result) Text() string { return r.Message.Text() }
 
-// Run 阻塞执行直到完成。
+// Run 阻塞执行直到完成或挂起。
 func (a *Agent) Run(ctx context.Context, req RunRequest) (*Result, error) {
 	return collect(a.RunStream(ctx, req))
+}
+
+// ResumeRun 阻塞恢复挂起的运行，直到完成或再次挂起。
+func (a *Agent) ResumeRun(ctx context.Context, runID string) (*Result, error) {
+	return collect(a.ResumeStream(ctx, runID))
 }
 
 func collect(events iter.Seq2[StreamEvent, error]) (*Result, error) {
@@ -116,16 +256,27 @@ func collect(events iter.Seq2[StreamEvent, error]) (*Result, error) {
 		if err != nil {
 			return nil, err
 		}
-		if ev.Type == EventRunCompleted {
-			res := &Result{RunID: ev.RunID}
-			if ev.Message != nil {
-				res.Message = *ev.Message
-			}
-			if ev.Usage != nil {
-				res.Usage = *ev.Usage
-			}
-			return res, nil
+		var status RunStatus
+		switch ev.Type {
+		case EventRunCompleted:
+			status = run.StatusCompleted
+		case EventRunWaiting:
+			status = run.StatusWaiting
+		case EventRunCancelled:
+			return nil, context.Canceled
+		case EventRunExpired:
+			return nil, ErrRunExpired
+		default:
+			continue
 		}
+		res := &Result{RunID: ev.RunID, Status: status, ApprovalIDs: ev.ApprovalIDs}
+		if ev.Message != nil {
+			res.Message = *ev.Message
+		}
+		if ev.Usage != nil {
+			res.Usage = *ev.Usage
+		}
+		return res, nil
 	}
 	return nil, errors.New("agentkit: run ended without completion")
 }

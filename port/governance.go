@@ -2,7 +2,6 @@ package port
 
 import (
 	"context"
-	"iter"
 	"time"
 
 	"go.qbxhub.com/agentkit-go/domain/approval"
@@ -36,12 +35,16 @@ type PolicyEngine interface {
 	Evaluate(ctx context.Context, p run.Principal, call conversation.ToolCall, kind capability.ActionKind) (Verdict, error)
 }
 
-// EventSink 保存带序号的运行事件，支持断线后按序号续读（M2）。
+// EventSink 保存带序号的运行事件，支持断线后按序号续读。
+//
+// 序号在同一 RunID 内从 1 开始单调递增、无空洞。实现必须并发安全。
 type EventSink interface {
-	// Append 写入事件并分配单调递增序号。
-	Append(ctx context.Context, ev run.Event) (uint64, error)
-	// Read 读取 afterSeq 之后的事件；未终止的 Run 会持续等待新事件。
-	Read(ctx context.Context, runID string, afterSeq uint64) iter.Seq2[run.Event, error]
+	// Append 写入事件并分配序号，返回写入后的事件（含 Seq）。
+	Append(ctx context.Context, ev run.Event) (run.Event, error)
+	// Read 不阻塞地返回 afterSeq 之后最多 limit 条事件（limit <= 0 表示不限）。
+	Read(ctx context.Context, runID string, afterSeq uint64, limit int) ([]run.Event, error)
+	// Wait 阻塞直到 runID 出现序号大于 afterSeq 的事件，或 ctx 结束。
+	Wait(ctx context.Context, runID string, afterSeq uint64) error
 }
 
 // Observer 接收领域事件投影出的技术指标 / 链路。实现必须并发安全且不阻塞。
@@ -49,15 +52,17 @@ type Observer interface {
 	OnEvent(ctx context.Context, ev run.Event)
 }
 
-// AuditEntry 是一条安全审计记录（已经过 Redactor 脱敏）。
+// AuditEntry 是一条安全审计记录（Detail 已经过 Redactor 脱敏）。
 type AuditEntry struct {
 	Time       time.Time
 	RunID      string
+	Agent      string
 	Principal  run.Principal
 	Approver   string
-	Action     string
+	Action     string // 取自领域事件类型，如 tool_call / approval_decided
 	ToolName   string
 	ToolCallID string
+	ApprovalID string
 	Detail     map[string]string
 }
 
@@ -66,7 +71,7 @@ type AuditLogger interface {
 	Log(ctx context.Context, e AuditEntry) error
 }
 
-// Redactor 对审计 / 观测内容脱敏。
+// Redactor 对审计内容脱敏。field 是 Detail 的键（如 "args"），value 是原文。
 type Redactor interface {
 	Redact(field, value string) string
 }

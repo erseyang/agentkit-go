@@ -64,3 +64,19 @@ func TestSessionAppendTurnOptimisticLock(t *testing.T) {
 		t.Errorf("session = %+v", s)
 	}
 }
+
+func TestSessionWaitingMarker(t *testing.T) {
+	s := &Session{ID: "s1"}
+	if err := s.MarkWaiting(1, "r1"); !errors.Is(err, ErrVersionConflict) {
+		t.Fatalf("stale MarkWaiting: %v", err)
+	}
+	if err := s.MarkWaiting(0, "r1"); err != nil || s.WaitingRunID != "r1" || s.Version != 1 {
+		t.Fatalf("MarkWaiting: %v %+v", err, s)
+	}
+	if s.ClearWaiting("other") || s.Version != 1 {
+		t.Error("ClearWaiting with wrong run changed state")
+	}
+	if err := s.AppendTurn(1, Turn{RunID: "r1"}); err != nil || s.WaitingRunID != "" || s.Version != 2 {
+		t.Fatalf("AppendTurn should clear marker: %v %+v", err, s)
+	}
+}

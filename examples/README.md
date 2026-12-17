@@ -25,6 +25,7 @@ shell 中已 export 的变量优先，不会被 `.env` 覆盖。
 | [structured_output](structured_output/main.go) | 从客服对话抽取工单 | `Generate[T]`、`enum` / `desc` Tag、自定义 `JSONSchemaer`（高精度金额）、解析失败**自动重试** |
 | [policy_guard](policy_guard/main.go) | 订单客服：查询与退款 | `PolicyEngine.CanUse` 按角色隐藏工具、`Evaluate` 按参数拒绝超额退款、`IdempotencyKey` 幂等、`Untrusted` 防间接注入 |
 | [budget_observe](budget_observe/main.go) | 库存机器人与写作助手 | 相同参数连续失败**熔断**、Token **预算**耗尽终止、`slogobs` 脱敏日志、消费端 `break` 中途停止 |
+| [multi_agent_approval](multi_agent_approval/main.go) | 门店补货：协调员 + 库存 / 采购子 Agent | `AsSubAgentTool` 主从委托、Sync 审批挂起与 `Resume`、Async 审批批准即执行、`Start` / `Subscribe` 序号续读、主管改参复核、`BeforeResume`、会话挂起时拒绝新请求 |
 | [chat_basic](chat_basic/main.go) | 基础对话 | 连接真实模型的最小示例（需配置上述环境变量） |
 
 ```bash
@@ -32,6 +33,7 @@ go run ./examples/tool_calling
 go run ./examples/structured_output
 go run ./examples/policy_guard
 go run ./examples/budget_observe
+go run ./examples/multi_agent_approval
 ```
 
 `internal/exampleutil` 是示例共用的小工具：选择模型、打印事件流。

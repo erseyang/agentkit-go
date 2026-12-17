@@ -60,7 +60,7 @@ func (r rolePolicy) CanUse(_ context.Context, p agentkit.Principal, _ agentkit.T
 	}
 }
 
-// Evaluate：退款金额超过额度直接拒绝（M2 起可改为 VerdictRequireApproval 走人工审批）。
+// Evaluate：退款金额超过额度直接拒绝（也可返回 VerdictRequireApproval 走人工审批，见 multi_agent_approval 示例）。
 func (r rolePolicy) Evaluate(_ context.Context, p agentkit.Principal, call agentkit.ToolCall, _ agentkit.ActionKind) (agentkit.Verdict, error) {
 	if call.Name == "refund_order" {
 		var in refundArgs

@@ -26,15 +26,36 @@ for ev, err := range ag.RunStream(ctx, agentkit.RunRequest{Input: "1+2=?"}) {
 out, err := agentkit.Generate[Summary](ctx, ag, req) // 泛型结构化输出
 ```
 
+### 后台运行、断线续读与人工审批
+
+```go
+runID, err := ag.Start(ctx, agentkit.RunRequest{SessionID: sid, Input: query, Principal: user})
+for ev, err := range ag.Subscribe(ctx, runID, lastSeq) { // 断线后从最后收到的 Seq 续读，空闲 15 秒一次心跳
+	// ev.Type == agentkit.EventRunWaiting 时，运行挂起等待 ev.ApprovalIDs 审批
+}
+
+ap, err := ag.Decide(ctx, approvalID, agentkit.Decision{Approve: true, Approver: "boss"}) // Async 审批批准即执行
+err = ag.Resume(ctx, runID) // Sync 审批全部决策后恢复，事件续写在原事件流上
+```
+
+风控在 `PolicyEngine.Evaluate` 中返回 `VerdictRequireApproval`：
+
+- `ApprovalAsync`：生成待审单，模型收到单号后继续，运行不挂起。批准后框架以发起人身份执行工具。
+- `ApprovalSync`：模型先收到占位结果。若后续步骤依赖该结果，模型调用内置的 `wait_for_approvals`，或工具声明了 `BlockOnApproval()`，运行随即挂起；`Resume` 后真实结果回注给模型。
+
+子 Agent 用 `agentkit.AsSubAgentTool(child, "描述")` 挂到主控上，完整流程见 [examples/multi_agent_approval](examples/multi_agent_approval/main.go)。
+
+运行实体默认保存在进程内存（`adapter/memory`）。多副本部署时，用 `WithStores` 换成共享存储，主从 Agent 树要使用同一组存储。
+
 ## 目录结构
 
 | 目录 | 说明 |
 | :--- | :--- |
-| `agentkit.go` / `alias.go` / `tool.go` / `structured.go` | 门面：`New`、`Option`、`RunStream`、`Run`、`NewTool`、`Generate[T]` 与类型别名 |
+| `agentkit.go` / `alias.go` / `tool.go` / `structured.go` | 门面：`New`、`Option`、`RunStream` / `Run`、`Start` / `Subscribe`、`Decide` / `Resume` / `Cancel`、`AsSubAgentTool`、`NewTool`、`Generate[T]` 与类型别名 |
 | `domain/` | 纯标准库领域模型：`run`、`approval`、`conversation`、`capability`、`speech` |
 | `port/` | 端口：`LLM`、`Transcriber`、`PolicyEngine`、`EventSink`、`Observer`、`AuditLogger` 等 |
-| `app/` | 应用用例：`runner`（ReAct 循环） |
-| `adapter/` | 零依赖适配器：`openai`（OpenAI 兼容流式接口，含 Ollama）、`slogobs` |
+| `app/` | 应用用例：`runner`（ReAct 循环、审批单创建、`wait_for_approvals`）、`engine`（运行生命周期、续读、审批恢复、子 Agent、会话）、`projection`（事件 → 事件流 / 审计 / 观测） |
+| `adapter/` | 零依赖适配器：`openai`（OpenAI 兼容流式接口，含 Ollama）、`memory`（仓储与事件流内存实现）、`slogobs` |
 | `internal/` | `schema`（反射推导 JSON Schema） |
 | `agenttest/` | 测试替身：`MockScriptedLLM` 等 |
 | `examples/` | 示例程序 |
@@ -48,7 +69,7 @@ out, err := agentkit.Generate[Summary](ctx, ag, req) // 泛型结构化输出
 | :--- | :--- |
 | M1 最小可用内核 | 已完成：多模态消息模型、Schema 推导与校验（工具参数、`Generate[T]` 输出）、ReAct 循环（并发工具 / 共享预算 / 错误熔断）、OpenAI 兼容流式适配器、`CanUse` 权限过滤、`slogobs`、`MockScriptedLLM`；对真实模型的验证见 `make ollama-test` |
 | M1.5 语音转写 | `domain/speech`、`AlignSpeakers` 与转写端口已就绪；音频重采样、转写会话层、千问适配器待开发 |
-| M2 运行实体与审批 | 领域模型（Run 状态机、Approval、Session 乐观锁）与端口已定义；后台运行与断线续读（`Start` / `Subscribe`）、审批恢复（`Resume`）、子 Agent、内存仓储待开发 |
+| M2 运行实体与审批 | 已完成：Run / Approval / Session 仓储与内存实现（乐观锁、CAS 抢占）、`Start` / `Subscribe` 序号续读与心跳、`AsSubAgentTool`、Async / Sync 双模审批（`wait_for_approvals`、`PrincipalCodec`、改参复核、`BeforeResume`、TTL 过期）、事件统一投影到事件流 / `AuditLogger`（`Redactor` 脱敏）/ `Observer` |
 | M3 上下文与 Skill | 待开发：动静分离组装、三级压缩、版本化 Skill 与 `load_skill` |
 | M4 生态与质量 | 待开发：`contrib/*` 子模块（OpenAI 语音、SQL、沙箱、OTel、MCP、评测） |
 | M5 实时语音对话 | 待开发 |
