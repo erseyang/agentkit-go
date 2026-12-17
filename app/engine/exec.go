@@ -96,7 +96,12 @@ func (e *Engine) prepareStart(ctx context.Context, req StartRequest) (*execution
 	}
 
 	history := req.History
-	var sessVer int64
+	var (
+		sessVer    int64
+		bounds     []int
+		summary    string
+		cursorBase int
+	)
 	if req.SessionID != "" {
 		s, err := e.loadSession(ctx, req.SessionID)
 		if err != nil {
@@ -105,7 +110,8 @@ func (e *Engine) prepareStart(ctx context.Context, req StartRequest) (*execution
 		if s.WaitingRunID != "" && !e.cfg.AllowRunsWhileWaiting {
 			return fail(fmt.Errorf("%w: %s", ErrSessionWaiting, s.WaitingRunID))
 		}
-		history, sessVer = s.Messages(), s.Version
+		history, bounds = s.Window()
+		sessVer, summary, cursorBase = s.Version, s.Summary, s.SummaryCursor
 	}
 	blob, err := e.cfg.Codec.Encode(req.Principal)
 	if err != nil {
@@ -135,6 +141,9 @@ func (e *Engine) prepareStart(ctx context.Context, req StartRequest) (*execution
 		Messages:       msgs,
 		TurnStart:      len(history),
 		SessionVersion: sessVer,
+		TurnBounds:     bounds,
+		Summary:        summary,
+		CursorBase:     cursorBase,
 		ResponseFormat: req.ResponseFormat,
 	}
 	return x, rreq, nil
@@ -384,6 +393,9 @@ func (x *execution) appendTurn(ctx context.Context, out runner.Outcome) error {
 		expected = s.Version
 	}
 	turn := conversation.Turn{RunID: x.run.ID, Messages: slices.Clone(cp.Messages[cp.TurnStart:]), Usage: out.Usage}
+	if cp.CompactedTurns > 0 {
+		s.AdvanceSummary(cp.CursorBase+cp.CompactedTurns, cp.Summary)
+	}
 	if err := s.AppendTurn(expected, turn); err != nil {
 		return err
 	}

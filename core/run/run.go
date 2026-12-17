@@ -99,6 +99,26 @@ type Checkpoint struct {
 	Awaiting []string `json:"awaiting,omitempty"`
 	// UntrustedSources 记录本次运行中返回过不可信数据的工具，用于审批触发链路展示。
 	UntrustedSources []string `json:"untrusted_sources,omitempty"`
+
+	// Skills 是运行开始时锁定的 Skill 目录快照（恢复后保持不变，保证前缀稳定）。
+	Skills []SkillRef `json:"skills,omitempty"`
+	// TurnBounds 是 Messages[:TurnStart] 中各历史轮次的起始下标（升序，首项为 0）。
+	TurnBounds []int `json:"turn_bounds,omitempty"`
+	// Summary 是早期轮次的结构化摘要，组装时置于历史之前。
+	Summary string `json:"summary,omitempty"`
+	// CursorBase 是加载历史时会话的摘要游标；CompactedTurns 是本次运行并入摘要的
+	// 历史轮次数。完成写回会话时游标推进为两者之和。
+	CursorBase     int `json:"cursor_base,omitempty"`
+	CompactedTurns int `json:"compacted_turns,omitempty"`
+	// DroppedTurns 是本次运行裁剪掉、但不推进会话游标的轮次数。
+	DroppedTurns int `json:"dropped_turns,omitempty"`
+}
+
+// SkillRef 是锁定的 Skill 目录项。
+type SkillRef struct {
+	Name        string `json:"name"`
+	Version     string `json:"version"`
+	Description string `json:"description"`
 }
 
 // PendingCall 是一个结果被延迟的工具调用。模型此前收到的是占位结果，

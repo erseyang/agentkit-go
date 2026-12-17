@@ -45,6 +45,31 @@ err = ag.Resume(ctx, runID) // Sync 审批全部决策后恢复，事件续写�
 
 子 Agent 用 `agentkit.AsSubAgentTool(child, "描述")` 挂到主控上，完整流程见 [examples/multi_agent_approval](examples/multi_agent_approval/main.go)。
 
+### Skill 与上下文管理
+
+```go
+//go:embed skills
+var skillFS embed.FS
+
+skills, _ := agentkit.NewFSSkillProvider(skillFS, "skills") // skills/<名称>/SKILL.md，带 name / version / description 头部
+
+ag, err := agentkit.New("support",
+	agentkit.WithSkills(skills), // 目录常驻系统提示，模型按需调用 load_skill 读正文
+	agentkit.WithRuntimeContext(func(ctx context.Context, p agentkit.Principal) string {
+		return "当前用户：" + p.Subject // 放进本轮用户消息，系统提示前缀不变
+	}),
+	agentkit.WithContextConfig(agentkit.ContextConfig{
+		ContextWindow: 128000,     // 估算超过 60% 触发，一次压回 35%
+		Summarizer:    smallModel, // 二级摘要用的轻量模型
+	}),
+)
+```
+
+- **前缀稳定**：系统提示 + 按名称排序的工具与 Skill 目录固定在头部；Skill 目录与版本在运行开始时锁定，挂起恢复后不变。
+- **Skill 热更新**：`NewMemorySkillProvider` 的 `Publish` 发布新版本，只影响之后开始的运行；旧版本保留，进行中的运行读到的始终是锁定版本。
+- **三级压缩**（只动历史轮次，本轮不动）：一级折叠老轮次中超过 2KB 的工具输出与已读 Skill 正文；二级用轻量模型把早期轮次并入固定槽位的结构化摘要，摘要与游标写回会话；三级按整轮裁剪，只在本次运行生效，事件 `Level=3` 供告警。
+- 单次工具输出默认上限 32KB，超出时保留头尾。
+
 运行实体默认保存在进程内存（各业务包内的 `Memory*` 实现）。多副本部署时，用 `WithStores` 换成共享存储，主从 Agent 树要使用同一组存储。
 
 ## 目录结构
@@ -55,9 +80,10 @@ err = ag.Resume(ctx, runID) // Sync 审批全部决策后恢复，事件续写�
 | `core/run/` | 运行上下文：`Run` 聚合与状态机、事件、共享预算；`Repository` / `EventSink` 接口及 `MemoryRepository` / `MemoryEventSink` |
 | `core/approval/` | 审批上下文：`Approval` 聚合（Sync / Async、TTL、执行结果）；`Repository` 接口及 `MemoryRepository` |
 | `core/conversation/` | 会话上下文：多模态 `Message`、`Session` 轮次与等待标记；`SessionRepository` 接口及 `MemorySessionRepository` |
-| `core/capability/` / `core/speech/` | 工具 / Skill 定义；语音转写领域模型与说话人对齐 |
+| `core/capability/` | 工具定义；`Skill`、`SKILL.md` 解析、`SkillProvider` 及 `FSSkillProvider`（embed.FS）/ `MemorySkillProvider`（热更新） |
+| `core/speech/` | 语音转写领域模型与说话人对齐 |
 | `port/` | 外部能力端口：`LLM`、`Transcriber`、`PolicyEngine`、`Observer`、`AuditLogger`、`Redactor`、`PrincipalCodec` 等 |
-| `app/` | 应用用例：`runner`（ReAct 循环、审批单创建、`wait_for_approvals`）、`engine`（运行生命周期、续读、审批恢复、子 Agent、会话）、`projection`（事件 → 事件流 / 审计 / 观测） |
+| `app/` | 应用用例：`runner`（ReAct 循环、审批单创建、`wait_for_approvals`）、`engine`（运行生命周期、续读、审批恢复、子 Agent、会话）、`contextmgr`（前缀组装、Token 估算、三级压缩）、`projection`（事件 → 事件流 / 审计 / 观测） |
 | `adapter/` | 零依赖适配器：`openai`（OpenAI 兼容流式接口，含 Ollama）、`slogobs` |
 | `internal/` | `schema`（反射推导 JSON Schema）、`clone`（内存实现共用的深拷贝） |
 | `agenttest/` | 测试替身：`MockScriptedLLM` 等 |
@@ -73,7 +99,7 @@ err = ag.Resume(ctx, runID) // Sync 审批全部决策后恢复，事件续写�
 | M1 最小可用内核 | 已完成：多模态消息模型、Schema 推导与校验（工具参数、`Generate[T]` 输出）、ReAct 循环（并发工具 / 共享预算 / 错误熔断）、OpenAI 兼容流式适配器、`CanUse` 权限过滤、`slogobs`、`MockScriptedLLM`；对真实模型的验证见 `make ollama-test` |
 | M1.5 语音转写 | `core/speech`、`AlignSpeakers` 与转写端口已就绪；音频重采样、转写会话层、千问适配器待开发 |
 | M2 运行实体与审批 | 已完成：Run / Approval / Session 仓储与内存实现（乐观锁、CAS 抢占）、`Start` / `Subscribe` 序号续读与心跳、`AsSubAgentTool`、Async / Sync 双模审批（`wait_for_approvals`、`PrincipalCodec`、改参复核、`BeforeResume`、TTL 过期）、事件统一投影到事件流 / `AuditLogger`（`Redactor` 脱敏）/ `Observer` |
-| M3 上下文与 Skill | 待开发：动静分离组装、三级压缩、版本化 Skill 与 `load_skill` |
+| M3 上下文与 Skill | 已完成：动静分离组装（`<runtime_context>`）、回差水位与三级压缩（折叠 / 摘要游标 / 整轮裁剪）、版本化 `SKILL.md`（`embed.FS` 与热更新 Provider、运行内版本锁定）与 `load_skill` |
 | M4 生态与质量 | 待开发：`contrib/*` 子模块（OpenAI 语音、SQL、沙箱、OTel、MCP、评测） |
 | M5 实时语音对话 | 待开发 |
 

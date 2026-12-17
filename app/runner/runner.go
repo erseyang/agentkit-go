@@ -19,6 +19,7 @@ import (
 	"sync"
 	"time"
 
+	"go.qbxhub.com/agentkit-go/app/contextmgr"
 	"go.qbxhub.com/agentkit-go/core/approval"
 	"go.qbxhub.com/agentkit-go/core/capability"
 	"go.qbxhub.com/agentkit-go/core/conversation"
@@ -48,6 +49,14 @@ type Config struct {
 	MaxParallelTools  int               // 默认 8
 	MaxRepeatedErrors int               // 同名同参数连续出错达到该次数后熔断，默认 3
 	ApprovalTTL       time.Duration     // 审批单有效期，默认 24 小时
+
+	// Skills 提供领域技能；目录在运行开始时锁定版本，模型通过 load_skill 读取正文。
+	Skills capability.SkillProvider
+	// RuntimeContext 返回本轮的动态信息（时间、登录人等），作为 <runtime_context>
+	// 放进本轮用户消息，保持系统提示前缀稳定。
+	RuntimeContext func(ctx context.Context, p run.Principal) string
+	// Context 是上下文压缩与工具输出截断配置。
+	Context contextmgr.Config
 }
 
 // Request 是单次执行请求。
@@ -60,6 +69,11 @@ type Request struct {
 	// TurnStart / SessionVersion 原样写入新运行的检查点（会话中本轮起点与乐观锁版本）。
 	TurnStart      int
 	SessionVersion int64
+	// TurnBounds 是 Messages[:TurnStart] 中各历史轮次的起点；为空时按用户消息切分。
+	TurnBounds []int
+	// Summary / CursorBase 是会话中早期轮次的摘要与摘要游标。
+	Summary    string
+	CursorBase int
 	// Checkpoint 非空表示从挂起处恢复；Inject 是回注的审批结果消息。
 	Checkpoint     *run.Checkpoint
 	Inject         []conversation.Message
@@ -88,6 +102,7 @@ type Outcome struct {
 // Runner 是无状态的 ReAct 执行器。
 type Runner struct {
 	cfg        Config
+	ctxCfg     contextmgr.Config
 	tools      map[string]capability.Tool
 	validators map[string]*schema.Validator // 工具参数校验器，New 时预编译
 	waitTool   bool
@@ -109,6 +124,7 @@ func New(cfg Config) (*Runner, error) {
 	}
 	r := &Runner{
 		cfg:        cfg,
+		ctxCfg:     cfg.Context.WithDefaults(),
 		tools:      make(map[string]capability.Tool, len(cfg.Tools)),
 		validators: make(map[string]*schema.Validator, len(cfg.Tools)),
 		waitTool:   cfg.Policy != nil,
@@ -118,8 +134,8 @@ func New(cfg Config) (*Runner, error) {
 		if spec.Name == "" {
 			return nil, errors.New("runner: tool name is empty")
 		}
-		if spec.Name == WaitToolName {
-			return nil, fmt.Errorf("runner: tool name %q is reserved", WaitToolName)
+		if spec.Name == WaitToolName || spec.Name == contextmgr.LoadSkillToolName {
+			return nil, fmt.Errorf("runner: tool name %q is reserved", spec.Name)
 		}
 		if _, dup := r.tools[spec.Name]; dup {
 			return nil, fmt.Errorf("runner: duplicate tool %q", spec.Name)
@@ -227,6 +243,15 @@ type loop struct {
 	mu        sync.Mutex
 	errCount  map[string]int
 	untrusted []string
+
+	skills     []run.SkillRef
+	system     string
+	summary    string
+	turnBounds []int
+	cursorBase int
+	compacted  int
+	dropped    int
+	est        *contextmgr.Estimator
 }
 
 func (l *loop) run(ctx context.Context) Outcome {
@@ -236,11 +261,21 @@ func (l *loop) run(ctx context.Context) Outcome {
 		l.step, l.usage = cp.Step, cp.Usage
 		l.pending = slices.Clone(cp.Pending)
 		l.untrusted = slices.Clone(cp.UntrustedSources)
+		l.skills, l.turnBounds = slices.Clone(cp.Skills), slices.Clone(cp.TurnBounds)
+		l.summary, l.cursorBase, l.compacted, l.dropped = cp.Summary, cp.CursorBase, cp.CompactedTurns, cp.DroppedTurns
 	} else {
 		l.msgs = slices.Clone(l.req.Messages)
 		l.turnStart, l.sessVer = l.req.TurnStart, l.req.SessionVersion
+		l.turnBounds = slices.Clone(l.req.TurnBounds)
+		l.summary, l.cursorBase = l.req.Summary, l.req.CursorBase
+		if err := l.lockSkills(ctx); err != nil {
+			return l.fail(err)
+		}
+		l.injectRuntimeContext(ctx)
 	}
 	l.selectTools(ctx)
+	l.system = contextmgr.SystemPrompt(l.r.cfg.SystemPrompt, l.skills)
+	l.est = contextmgr.NewEstimator(l.r.ctxCfg, len(l.system)+contextmgr.ToolSpecsBytes(l.specs))
 
 	// 恢复时仍有阻塞的待审项（如子 Agent 再次挂起）：不调用模型，直接继续挂起。
 	if blocking := l.blocking(); len(blocking) > 0 {
@@ -255,7 +290,10 @@ func (l *loop) run(ctx context.Context) Outcome {
 		if err := l.req.Budget.TakeStep(); err != nil {
 			return l.fail(err)
 		}
-		assistant, err := l.callLLM(ctx, l.withSystem())
+		if err := l.compact(ctx); err != nil {
+			return l.fail(err)
+		}
+		assistant, err := l.callLLM(ctx, contextmgr.Assemble(l.system, l.summary, l.msgs))
 		if err != nil {
 			return l.fail(err)
 		}
@@ -323,12 +361,63 @@ func (l *loop) blocking() []run.PendingCall {
 	return out
 }
 
-func (l *loop) withSystem() []conversation.Message {
-	msgs := make([]conversation.Message, 0, len(l.msgs)+1)
-	if sp := l.r.cfg.SystemPrompt; sp != "" {
-		msgs = append(msgs, conversation.NewText(conversation.RoleSystem, sp))
+// lockSkills 读取 Skill 目录并锁定版本。
+func (l *loop) lockSkills(ctx context.Context) error {
+	if l.r.cfg.Skills == nil {
+		return nil
 	}
-	return append(msgs, l.msgs...)
+	cat, err := l.r.cfg.Skills.Catalog(ctx)
+	if err != nil {
+		return fmt.Errorf("load skill catalog: %w", err)
+	}
+	for _, s := range cat {
+		l.skills = append(l.skills, run.SkillRef{Name: s.Name, Version: s.Version, Description: s.Description})
+	}
+	slices.SortFunc(l.skills, func(a, b run.SkillRef) int { return strings.Compare(a.Name, b.Name) })
+	return nil
+}
+
+// injectRuntimeContext 把动态信息放进本轮第一条用户消息的开头。
+func (l *loop) injectRuntimeContext(ctx context.Context) {
+	f := l.r.cfg.RuntimeContext
+	if f == nil || l.turnStart >= len(l.msgs) || l.msgs[l.turnStart].Role != conversation.RoleUser {
+		return
+	}
+	rc := f(ctx, l.req.Principal)
+	if rc == "" {
+		return
+	}
+	m := &l.msgs[l.turnStart]
+	m.Parts = append([]conversation.ContentPart{contextmgr.RuntimeContext(rc)}, m.Parts...)
+}
+
+// compact 在估算超过触发水位时执行三级压缩。
+func (l *loop) compact(ctx context.Context) error {
+	cfg := l.r.ctxCfg
+	if !cfg.Needs(l.est.Estimate(l.summary, l.msgs)) {
+		return nil
+	}
+	st := &contextmgr.State{Messages: l.msgs, TurnStart: l.turnStart, TurnBounds: l.turnBounds, Summary: l.summary,
+		Compacted: l.compacted, Dropped: l.dropped}
+	var budgetErr error
+	info := contextmgr.NewCompactor(cfg, l.est).Compact(ctx, st, func(u conversation.Usage) error {
+		l.usage = l.usage.Add(u)
+		if err := l.req.Budget.AddTokens(u.Total()); err != nil {
+			budgetErr = err
+			return err
+		}
+		return nil
+	})
+	if budgetErr != nil {
+		return budgetErr
+	}
+	if info == nil {
+		return nil
+	}
+	l.msgs, l.turnStart, l.turnBounds, l.summary = st.Messages, st.TurnStart, st.TurnBounds, st.Summary
+	l.compacted, l.dropped = st.Compacted, st.Dropped
+	l.emit(run.Event{Type: run.EventContextCompacted, Step: l.step, Compaction: info})
+	return nil
 }
 
 func (l *loop) fail(err error) Outcome {
@@ -361,6 +450,12 @@ func (l *loop) checkpoint(awaiting []string) *run.Checkpoint {
 		Pending:          slices.Clone(l.pending),
 		Awaiting:         awaiting,
 		UntrustedSources: untrusted,
+		Skills:           slices.Clone(l.skills),
+		TurnBounds:       slices.Clone(l.turnBounds),
+		Summary:          l.summary,
+		CursorBase:       l.cursorBase,
+		CompactedTurns:   l.compacted,
+		DroppedTurns:     l.dropped,
 	}
 }
 
@@ -372,10 +467,17 @@ func (l *loop) selectTools(ctx context.Context) {
 	if l.r.waitTool {
 		names = append(names, WaitToolName)
 	}
+	if len(l.skills) > 0 {
+		names = append(names, contextmgr.LoadSkillToolName)
+	}
 	slices.Sort(names)
 	for _, name := range names {
-		if name == WaitToolName {
+		switch name {
+		case WaitToolName:
 			l.specs = append(l.specs, waitToolSpec)
+			continue
+		case contextmgr.LoadSkillToolName:
+			l.specs = append(l.specs, l.loadSkillSpec())
 			continue
 		}
 		t := l.r.tools[name]
@@ -391,6 +493,8 @@ func (l *loop) selectTools(ctx context.Context) {
 // callLLM 调用模型并转发增量事件。
 func (l *loop) callLLM(ctx context.Context, msgs []conversation.Message) (conversation.Message, error) {
 	var text strings.Builder
+	var prompt int
+	defer func() { l.est.Observe(prompt, len(l.msgs)) }()
 	msg := conversation.Message{Role: conversation.RoleAssistant}
 	req := port.ChatRequest{
 		Model:          l.r.cfg.Model,
@@ -420,6 +524,7 @@ func (l *loop) callLLM(ctx context.Context, msgs []conversation.Message) (conver
 			msg.ProviderMeta[k] = v
 		}
 		if ch.Usage != nil {
+			prompt = ch.Usage.PromptTokens
 			l.usage = l.usage.Add(*ch.Usage)
 			if err := l.req.Budget.AddTokens(ch.Usage.Total()); err != nil {
 				return msg, err
@@ -495,6 +600,9 @@ func (l *loop) invoke(ctx context.Context, call conversation.ToolCall) (cr callR
 	if call.Name == WaitToolName && l.r.waitTool {
 		return l.waitCall(call)
 	}
+	if call.Name == contextmgr.LoadSkillToolName && len(l.skills) > 0 {
+		return l.loadSkill(ctx, call)
+	}
 	t, ok := l.visible[call.Name]
 	if !ok {
 		return fail(fmt.Errorf("unknown tool %q", call.Name))
@@ -544,7 +652,7 @@ func (l *loop) invoke(ctx context.Context, call conversation.ToolCall) (cr callR
 }
 
 func (l *loop) toolResult(call conversation.ToolCall, resp capability.ToolResponse) run.ToolResult {
-	content := resp.Content
+	content := contextmgr.TruncateToolOutput(resp.Content, l.r.ctxCfg.MaxToolOutputBytes)
 	if resp.Untrusted {
 		content = wrapUntrusted(content)
 		l.mu.Lock()
@@ -663,11 +771,50 @@ func (r *Runner) ExecApproved(ctx context.Context, req ExecApprovedRequest) run.
 	if err != nil {
 		return errorResult(call, err)
 	}
-	content := resp.Content
+	content := contextmgr.TruncateToolOutput(resp.Content, r.ctxCfg.MaxToolOutputBytes)
 	if resp.Untrusted {
 		content = wrapUntrusted(content)
 	}
 	return run.ToolResult{ToolCallID: call.ID, Name: call.Name, Content: content, Untrusted: resp.Untrusted}
+}
+
+func (l *loop) loadSkillSpec() capability.ToolSpec {
+	names := make([]string, len(l.skills))
+	for i, s := range l.skills {
+		names[i] = s.Name
+	}
+	params, _ := json.Marshal(map[string]any{
+		"type":                 "object",
+		"properties":           map[string]any{"name": map[string]any{"type": "string", "enum": names, "description": "Skill 名称"}},
+		"required":             []string{"name"},
+		"additionalProperties": false,
+	})
+	return capability.ToolSpec{
+		Name:        contextmgr.LoadSkillToolName,
+		Description: "读取一个领域技能（作业指导书）的完整正文。处理与某个 Skill 相关的任务前先调用。",
+		Parameters:  params,
+	}
+}
+
+// loadSkill 按运行锁定的版本读取 Skill 正文。
+func (l *loop) loadSkill(ctx context.Context, call conversation.ToolCall) (callResult, bool) {
+	fail := func(err error) (callResult, bool) { return callResult{result: errorResult(call, err)}, true }
+	var in struct {
+		Name string `json:"name"`
+	}
+	if err := json.Unmarshal(call.Arguments, &in); err != nil {
+		return fail(fmt.Errorf("invalid arguments: %w", err))
+	}
+	i := slices.IndexFunc(l.skills, func(s run.SkillRef) bool { return s.Name == in.Name })
+	if i < 0 {
+		return fail(fmt.Errorf("unknown skill %q", in.Name))
+	}
+	s, err := l.r.cfg.Skills.Load(ctx, in.Name, l.skills[i].Version)
+	if err != nil {
+		return fail(err)
+	}
+	content := contextmgr.SkillContent(s)
+	return callResult{result: run.ToolResult{ToolCallID: call.ID, Name: call.Name, Content: content}}, false
 }
 
 // waitRequest 是模型调用 wait_for_approvals 的声明。

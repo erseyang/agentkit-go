@@ -49,6 +49,15 @@ func (o *Observer) OnEvent(ctx context.Context, ev run.Event) {
 		attrs = append(attrs, slog.Int("prompt_tokens", u.PromptTokens), slog.Int("completion_tokens", u.CompletionTokens), slog.Int("cached_tokens", u.CachedTokens))
 	}
 	level := slog.LevelInfo
+	if c := ev.Compaction; c != nil {
+		attrs = append(attrs, slog.Int("level", c.Level), slog.Int("before_tokens", c.BeforeTokens),
+			slog.Int("after_tokens", c.AfterTokens), slog.Int("summarized", c.Summarized), slog.Int("dropped", c.Dropped))
+		if c.Level >= 3 || c.Error != "" {
+			// 三级裁剪会丢失信息，摘要失败说明降级，均需告警。
+			level = slog.LevelWarn
+			attrs = append(attrs, slog.String("error", c.Error))
+		}
+	}
 	if ev.Type == run.EventRunFailed {
 		level = slog.LevelError
 		attrs = append(attrs, slog.String("error", ev.Error))

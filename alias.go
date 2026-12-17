@@ -1,6 +1,7 @@
 package agentkit
 
 import (
+	"go.qbxhub.com/agentkit-go/app/contextmgr"
 	"go.qbxhub.com/agentkit-go/app/engine"
 	"go.qbxhub.com/agentkit-go/core/approval"
 	"go.qbxhub.com/agentkit-go/core/capability"
@@ -26,6 +27,20 @@ type (
 	ActionKind   = capability.ActionKind
 	JSONSchemaer = capability.JSONSchemaer
 	Skill        = capability.Skill
+	// SkillProvider 是 Skill 的来源（embed.FS、配置中心等）。
+	SkillProvider = capability.SkillProvider
+	// FSSkillProvider 从文件系统（通常是 embed.FS）读取 SKILL.md。
+	FSSkillProvider = capability.FSSkillProvider
+	// MemorySkillProvider 是可热更新、保留历史版本的 Skill 提供方。
+	MemorySkillProvider = capability.MemorySkillProvider
+)
+
+// 上下文。
+type (
+	// ContextConfig 是上下文压缩（水位、回差、摘要模型）与工具输出截断配置。
+	ContextConfig = contextmgr.Config
+	// Compaction 是 context_compacted 事件的压缩详情。
+	Compaction = run.Compaction
 )
 
 // 运行。
@@ -112,6 +127,22 @@ const (
 	EventRunCancelled      = run.EventRunCancelled
 	EventRunExpired        = run.EventRunExpired
 	EventHeartbeat         = run.EventHeartbeat
+	EventContextCompacted  = run.EventContextCompacted
+
+	// LoadSkillToolName 是内置的按需加载 Skill 正文的工具名。
+	LoadSkillToolName = contextmgr.LoadSkillToolName
+)
+
+// Skill 构造。
+var (
+	// ParseSkill 解析带 name / version / description 头部的 SKILL.md。
+	ParseSkill = capability.ParseSkill
+	// NewFSSkillProvider 读取 dir 下的 <name>/SKILL.md 与 *.md。
+	NewFSSkillProvider = capability.NewFSSkillProvider
+	// NewMemorySkillProvider 创建可热更新的 Skill 提供方。
+	NewMemorySkillProvider = capability.NewMemorySkillProvider
+	// ErrSkillNotFound 表示找不到指定名称或版本的 Skill。
+	ErrSkillNotFound = capability.ErrSkillNotFound
 )
 
 var (

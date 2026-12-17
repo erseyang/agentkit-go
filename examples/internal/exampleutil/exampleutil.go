@@ -72,6 +72,13 @@ func PrintEvents(events iter.Seq2[agentkit.StreamEvent, error]) (string, error) 
 			fmt.Println("  ■ 已取消")
 		case agentkit.EventRunExpired:
 			fmt.Println("  ■ 审批已过期")
+		case agentkit.EventContextCompacted:
+			c := ev.Compaction
+			fmt.Printf("  🗜 上下文压缩 L%d：%d → %d tokens（折叠 %d，摘要 %d 轮，裁剪 %d 轮）\n",
+				c.Level, c.BeforeTokens, c.AfterTokens, c.Folded, c.Summarized, c.Dropped)
+			if c.Error != "" {
+				fmt.Printf("    ⚠ %s\n", c.Error)
+			}
 		case agentkit.EventReasoningDelta:
 			fmt.Printf("  💭 %s\n", ev.Delta)
 		case agentkit.EventTextDelta:

@@ -26,6 +26,9 @@ const (
 	EventRunResumed      EventType = "run_resumed"
 	EventRunCancelled    EventType = "run_cancelled"
 	EventRunExpired      EventType = "run_expired"
+
+	// EventContextCompacted 表示上下文触发了压缩（Compaction 给出级别与效果）。
+	EventContextCompacted EventType = "context_compacted"
 )
 
 // Ends 报告该事件是否结束一段事件流（终态或挂起）。
@@ -80,8 +83,24 @@ type Event struct {
 	Usage    *conversation.Usage   `json:"usage,omitempty"`
 	Error    string                `json:"error,omitempty"`
 	Code     string                `json:"code,omitempty"`
+	// Compaction 是 context_compacted 的压缩详情。
+	Compaction *Compaction `json:"compaction,omitempty"`
 	// SchemaVersion 是事件结构版本，前端可据此兼容演进。
 	SchemaVersion int `json:"schema_version,omitempty"`
+}
+
+// Compaction 描述一次上下文压缩。
+type Compaction struct {
+	// Level 是本次用到的最高级别：1 折叠 / 截断，2 摘要，3 整轮裁剪（信息丢失，应告警）。
+	Level int `json:"level"`
+	// BeforeTokens / AfterTokens 是压缩前后的估算 Token 数。
+	BeforeTokens int `json:"before_tokens"`
+	AfterTokens  int `json:"after_tokens"`
+	Folded       int `json:"folded,omitempty"`     // 折叠的工具输出 / Skill 正文条数
+	Summarized   int `json:"summarized,omitempty"` // 并入摘要的轮次数
+	Dropped      int `json:"dropped,omitempty"`    // 被裁剪丢弃的轮次数
+	// Error 是摘要失败等非致命错误（压缩会降级到下一级继续）。
+	Error string `json:"error,omitempty"`
 }
 
 // SchemaVersion 是当前事件结构版本。

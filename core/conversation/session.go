@@ -27,7 +27,7 @@ type Turn struct {
 // 不变量：
 //   - Turns 只追加不覆写；
 //   - 写入需携带 expectedVersion（乐观锁）；
-//   - SummaryCursor 之前的轮次已被摘要覆盖（M3）。
+//   - SummaryCursor 之前的轮次已移出上下文（并入 Summary 或被裁剪），只作留档。
 type Session struct {
 	ID            string `json:"id"`
 	Version       int64  `json:"version"`
@@ -69,6 +69,25 @@ func (s *Session) ClearWaiting(runID string) bool {
 	}
 	s.WaitingRunID = ""
 	s.Version++
+	return true
+}
+
+// Window 返回送入模型的历史：SummaryCursor 之后各轮的消息，以及每轮在其中的起点。
+func (s *Session) Window() (msgs []Message, bounds []int) {
+	for _, t := range s.Turns[min(s.SummaryCursor, len(s.Turns)):] {
+		bounds = append(bounds, len(msgs))
+		msgs = append(msgs, t.Messages...)
+	}
+	return msgs, bounds
+}
+
+// AdvanceSummary 推进摘要游标并替换摘要（游标只进不退，且不超过轮次数）。
+// 不推进版本号，需与同一次 AppendTurn 一起保存。返回是否发生变化。
+func (s *Session) AdvanceSummary(cursor int, summary string) bool {
+	if cursor <= s.SummaryCursor || cursor > len(s.Turns) {
+		return false
+	}
+	s.SummaryCursor, s.Summary = cursor, summary
 	return true
 }
 

@@ -92,6 +92,19 @@ func WithRunTimeout(d time.Duration) Option { return func(o *options) { o.eng.Ru
 // WithHeartbeat 设置 Subscribe 的心跳间隔，默认 15 秒。
 func WithHeartbeat(d time.Duration) Option { return func(o *options) { o.eng.Heartbeat = d } }
 
+// WithSkills 挂载领域技能。目录（名称 + 描述）常驻系统提示，运行开始时锁定版本，
+// 模型通过内置 load_skill 工具按需读取正文。
+func WithSkills(p SkillProvider) Option { return func(o *options) { o.cfg.Skills = p } }
+
+// WithRuntimeContext 设置每轮注入的动态信息（时间、登录人等）。它作为
+// <runtime_context> 放进本轮用户消息，不改变系统提示前缀，对 KV-Cache 友好。
+func WithRuntimeContext(f func(ctx context.Context, p Principal) string) Option {
+	return func(o *options) { o.cfg.RuntimeContext = f }
+}
+
+// WithContextConfig 设置上下文压缩与工具输出截断。ContextWindow 为 0 时不压缩。
+func WithContextConfig(c ContextConfig) Option { return func(o *options) { o.cfg.Context = c } }
+
 // WithAllowRunsWhileWaiting 允许会话在有运行挂起等待审批时继续发起新运行（默认拒绝）。
 func WithAllowRunsWhileWaiting() Option {
 	return func(o *options) { o.eng.AllowRunsWhileWaiting = true }
