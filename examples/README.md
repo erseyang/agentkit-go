@@ -28,6 +28,7 @@ shell 中已 export 的变量优先，不会被 `.env` 覆盖。
 | [multi_agent_approval](multi_agent_approval/main.go) | 门店补货：协调员 + 库存 / 采购子 Agent | `AsSubAgentTool` 主从委托、Sync 审批挂起与 `Resume`、Async 审批批准即执行、`Start` / `Subscribe` 序号续读、主管改参复核、`BeforeResume`、会话挂起时拒绝新请求 |
 | [skills_context](skills_context/main.go) | 售后客服：退款 SOP 与多轮会话 | `embed.FS` 打包 `SKILL.md`、`load_skill` 按需读取、`WithRuntimeContext`、小窗口下的折叠与摘要压缩、会话摘要游标 |
 | [speech_transcribe](speech_transcribe/main.go) | 会议转写：实时字幕 → 说话人对齐 → 纪要 | `transcribe.NewInput` 重采样分帧、转写会话断线续传、`AlignSpeakers`、`Generate[T]` 结构化纪要 |
+| [rag_knowledge](rag_knowledge/main.go) | 售后客服：基于知识库回答并标注引用 | `Indexer` 切分入库、`knowledge_search` 工具模式与自动检索、按租户过滤、`knowledge_retrieved` 引用事件 |
 | [chat_basic](chat_basic/main.go) | 基础对话 | 连接真实模型的最小示例（需配置上述环境变量） |
 
 ```bash
@@ -38,6 +39,7 @@ go run ./examples/budget_observe
 go run ./examples/multi_agent_approval
 go run ./examples/skills_context
 go run ./examples/speech_transcribe
+go run ./examples/rag_knowledge
 ```
 
 `internal/exampleutil` 是示例共用的小工具：选择模型、打印事件流。

@@ -3,9 +3,12 @@ package agentkit
 import (
 	"go.qbxhub.com/agentkit-go/app/contextmgr"
 	"go.qbxhub.com/agentkit-go/app/engine"
+	"go.qbxhub.com/agentkit-go/app/rag"
+	"go.qbxhub.com/agentkit-go/app/runner"
 	"go.qbxhub.com/agentkit-go/core/approval"
 	"go.qbxhub.com/agentkit-go/core/capability"
 	"go.qbxhub.com/agentkit-go/core/conversation"
+	"go.qbxhub.com/agentkit-go/core/knowledge"
 	"go.qbxhub.com/agentkit-go/core/run"
 	"go.qbxhub.com/agentkit-go/port"
 )
@@ -35,6 +38,32 @@ type (
 	FSSkillProvider = capability.FSSkillProvider
 	// MemorySkillProvider 是可热更新、保留历史版本的 Skill 提供方。
 	MemorySkillProvider = capability.MemorySkillProvider
+)
+
+// 知识检索（RAG）。
+type (
+	// KnowledgeConfig 是检索增强配置（检索器、模式、TopK、按发起人过滤）。
+	KnowledgeConfig = runner.KnowledgeConfig
+	RetrievalMode   = runner.RetrievalMode
+	// Document / Chunk 是知识文档与检索片段。
+	Document = knowledge.Document
+	Chunk    = knowledge.Chunk
+	// KnowledgeQuery 是一次检索请求。
+	KnowledgeQuery = knowledge.Query
+	// Retriever 是检索端口；VectorStore 是向量存储（pgvector、Qdrant 等见 contrib）。
+	Retriever   = knowledge.Retriever
+	VectorStore = knowledge.VectorStore
+	// Splitter 按段落 / 句子边界切分文档。
+	Splitter = knowledge.Splitter
+	// Embedder 是文本向量化端口（adapter/openai 提供 OpenAI 兼容实现）。
+	Embedder  = port.Embedder
+	EmbedKind = port.EmbedKind
+	// VectorRetriever 用 Embedder + VectorStore 实现 Retriever；Indexer 负责切分、向量化与入库。
+	VectorRetriever = rag.VectorRetriever
+	Indexer         = rag.Indexer
+	// Retrieval 是 knowledge_retrieved 事件的检索详情。
+	Retrieval    = run.Retrieval
+	RetrievedRef = run.RetrievedRef
 )
 
 // 上下文。
@@ -130,6 +159,16 @@ const (
 	EventRunExpired        = run.EventRunExpired
 	EventHeartbeat         = run.EventHeartbeat
 	EventContextCompacted  = run.EventContextCompacted
+	// EventKnowledgeRetrieved 是知识检索事件（命中的文档与相关度，用于展示引用）。
+	EventKnowledgeRetrieved = run.EventKnowledgeRetrieved
+
+	RetrieveByTool = runner.RetrieveByTool
+	RetrieveAuto   = runner.RetrieveAuto
+	RetrieveBoth   = runner.RetrieveBoth
+	// KnowledgeToolName 是内置知识检索工具名。
+	KnowledgeToolName = contextmgr.KnowledgeToolName
+	EmbedDocument     = port.EmbedDocument
+	EmbedQuery        = port.EmbedQuery
 
 	// LoadSkillToolName 是内置的按需加载 Skill 正文的工具名。
 	LoadSkillToolName = contextmgr.LoadSkillToolName
@@ -152,6 +191,8 @@ var (
 	NewMemorySkillProvider = capability.NewMemorySkillProvider
 	// ErrSkillNotFound 表示找不到指定名称或版本的 Skill。
 	ErrSkillNotFound = capability.ErrSkillNotFound
+	// NewMemoryVectorStore 创建内存向量存储（单测、示例与小型知识库）。
+	NewMemoryVectorStore = knowledge.NewMemoryVectorStore
 )
 
 var (

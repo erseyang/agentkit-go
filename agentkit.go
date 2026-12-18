@@ -124,6 +124,11 @@ func WithRuntimeContext(f func(ctx context.Context, p Principal) string) Option 
 // WithContextConfig 设置上下文压缩与工具输出截断。ContextWindow 为 0 时不压缩。
 func WithContextConfig(c ContextConfig) Option { return func(o *options) { o.cfg.Context = c } }
 
+// WithKnowledge 启用检索增强（RAG）。默认提供内置 knowledge_search 工具由模型按需检索；
+// Mode 为 RetrieveAuto / RetrieveBoth 时每次新运行先用用户输入检索一次。
+// 资料作为不可信数据交给模型，检索记录写入事件流与审计。
+func WithKnowledge(k KnowledgeConfig) Option { return func(o *options) { o.cfg.Knowledge = &k } }
+
 // WithAllowRunsWhileWaiting 允许会话在有运行挂起等待审批时继续发起新运行（默认拒绝）。
 func WithAllowRunsWhileWaiting() Option {
 	return func(o *options) { o.eng.AllowRunsWhileWaiting = true }

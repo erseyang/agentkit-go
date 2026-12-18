@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"go.qbxhub.com/agentkit-go/agenttest"
+	"go.qbxhub.com/agentkit-go/core/knowledge"
 )
 
 func TestFakeTranscriberContract(t *testing.T) {
@@ -47,4 +48,8 @@ func TestLoadWAVFrames(t *testing.T) {
 	if _, err := agenttest.LoadWAVFrames(filepath.Join(t.TempDir(), "x"), time.Second); err == nil {
 		t.Fatal("missing file")
 	}
+}
+
+func TestMemoryVectorStoreContract(t *testing.T) {
+	agenttest.VectorStoreContract{Store: knowledge.NewMemoryVectorStore(), Dim: 8}.Run(t)
 }

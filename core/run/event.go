@@ -29,6 +29,8 @@ const (
 
 	// EventContextCompacted 表示上下文触发了压缩（Compaction 给出级别与效果）。
 	EventContextCompacted EventType = "context_compacted"
+	// EventKnowledgeRetrieved 表示完成了一次知识检索（Retrieval 给出命中的片段，用于展示引用与审计）。
+	EventKnowledgeRetrieved EventType = "knowledge_retrieved"
 )
 
 // Ends 报告该事件是否结束一段事件流（终态或挂起）。
@@ -85,6 +87,8 @@ type Event struct {
 	Code     string                `json:"code,omitempty"`
 	// Compaction 是 context_compacted 的压缩详情。
 	Compaction *Compaction `json:"compaction,omitempty"`
+	// Retrieval 是 knowledge_retrieved 的检索详情。
+	Retrieval *Retrieval `json:"retrieval,omitempty"`
 	// SchemaVersion 是事件结构版本，前端可据此兼容演进。
 	SchemaVersion int `json:"schema_version,omitempty"`
 }
@@ -101,6 +105,25 @@ type Compaction struct {
 	Dropped      int `json:"dropped,omitempty"`    // 被裁剪丢弃的轮次数
 	// Error 是摘要失败等非致命错误（压缩会降级到下一级继续）。
 	Error string `json:"error,omitempty"`
+}
+
+// Retrieval 描述一次知识检索（不含片段正文，避免事件流与审计中出现大段资料）。
+type Retrieval struct {
+	// Mode 是 auto（运行开始时自动检索）或 tool（模型调用 knowledge_search）。
+	Mode   string         `json:"mode"`
+	Query  string         `json:"query"`
+	Chunks []RetrievedRef `json:"chunks,omitempty"`
+	Error  string         `json:"error,omitempty"`
+}
+
+// RetrievedRef 是命中片段的引用信息，Index 与交给模型的 [编号] 一致。
+type RetrievedRef struct {
+	Index  int     `json:"index"`
+	ID     string  `json:"id"`
+	DocID  string  `json:"doc_id"`
+	Title  string  `json:"title,omitempty"`
+	Source string  `json:"source,omitempty"`
+	Score  float64 `json:"score"`
 }
 
 // SchemaVersion 是当前事件结构版本。

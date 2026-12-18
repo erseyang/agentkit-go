@@ -98,6 +98,21 @@ func (p *Projector) auditEntry(ev run.Event) (port.AuditEntry, bool) {
 			e.ToolName, e.ToolCallID = ev.ToolCall.Name, ev.ToolCall.ID
 			e.Detail["args"] = string(ev.ToolCall.Arguments)
 		}
+	case run.EventKnowledgeRetrieved:
+		// 记录访问了哪些文档（合规审计），不记录片段正文。
+		if ev.Retrieval == nil {
+			return e, false
+		}
+		e.Detail["mode"] = ev.Retrieval.Mode
+		e.Detail["query"] = ev.Retrieval.Query
+		docs := make([]string, 0, len(ev.Retrieval.Chunks))
+		for _, c := range ev.Retrieval.Chunks {
+			docs = append(docs, c.DocID)
+		}
+		e.Detail["docs"] = strings.Join(docs, ",")
+		if ev.Retrieval.Error != "" {
+			e.Detail["error"] = ev.Retrieval.Error
+		}
 	default:
 		return e, false
 	}
