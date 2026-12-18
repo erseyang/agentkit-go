@@ -79,6 +79,16 @@ func PrintEvents(events iter.Seq2[agentkit.StreamEvent, error]) (string, error) 
 			if c.Error != "" {
 				fmt.Printf("    ⚠ %s\n", c.Error)
 			}
+		case agentkit.EventKnowledgeRetrieved:
+			r := ev.Retrieval
+			if r.Error != "" {
+				fmt.Printf("  📚 检索失败（%s）：%s\n", r.Mode, r.Error)
+				break
+			}
+			fmt.Printf("  📚 检索（%s）「%s」命中 %d 条\n", r.Mode, r.Query, len(r.Chunks))
+			for _, c := range r.Chunks {
+				fmt.Printf("     [%d] %s %s（%.2f）\n", c.Index, c.Title, c.Source, c.Score)
+			}
 		case agentkit.EventReasoningDelta:
 			fmt.Printf("  💭 %s\n", ev.Delta)
 		case agentkit.EventTextDelta:

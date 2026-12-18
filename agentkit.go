@@ -54,8 +54,27 @@ func WithBudget(b Budget) Option { return func(o *options) { o.cfg.Budget = b } 
 // WithPolicy 设置权限风控引擎。设置后模型可使用内置的 wait_for_approvals 工具。
 func WithPolicy(p PolicyEngine) Option { return func(o *options) { o.cfg.Policy = p } }
 
-// WithObserver 设置观测器（如 adapter/slogobs）。
+// WithObserver 设置观测器（如 adapter/slogobs）。需要多个时用 MultiObserver 组合。
 func WithObserver(obs Observer) Option { return func(o *options) { o.eng.Observer = obs } }
+
+// MultiObserver 把事件依次分发给多个观测器（nil 会被跳过）。
+func MultiObserver(obs ...Observer) Observer {
+	var list multiObserver
+	for _, o := range obs {
+		if o != nil {
+			list = append(list, o)
+		}
+	}
+	return list
+}
+
+type multiObserver []Observer
+
+func (m multiObserver) OnEvent(ctx context.Context, ev StreamEvent) {
+	for _, o := range m {
+		o.OnEvent(ctx, ev)
+	}
+}
 
 // WithMaxParallelTools 设置单步内工具并发上限。
 func WithMaxParallelTools(n int) Option { return func(o *options) { o.cfg.MaxParallelTools = n } }
@@ -104,6 +123,11 @@ func WithRuntimeContext(f func(ctx context.Context, p Principal) string) Option 
 
 // WithContextConfig 设置上下文压缩与工具输出截断。ContextWindow 为 0 时不压缩。
 func WithContextConfig(c ContextConfig) Option { return func(o *options) { o.cfg.Context = c } }
+
+// WithKnowledge 启用检索增强（RAG）。默认提供内置 knowledge_search 工具由模型按需检索；
+// Mode 为 RetrieveAuto / RetrieveBoth 时每次新运行先用用户输入检索一次。
+// 资料作为不可信数据交给模型，检索记录写入事件流与审计。
+func WithKnowledge(k KnowledgeConfig) Option { return func(o *options) { o.cfg.Knowledge = &k } }
 
 // WithAllowRunsWhileWaiting 允许会话在有运行挂起等待审批时继续发起新运行（默认拒绝）。
 func WithAllowRunsWhileWaiting() Option {

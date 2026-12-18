@@ -20,9 +20,11 @@ import (
 	"time"
 
 	"go.qbxhub.com/agentkit-go/app/contextmgr"
+	"go.qbxhub.com/agentkit-go/app/rag"
 	"go.qbxhub.com/agentkit-go/core/approval"
 	"go.qbxhub.com/agentkit-go/core/capability"
 	"go.qbxhub.com/agentkit-go/core/conversation"
+	"go.qbxhub.com/agentkit-go/core/knowledge"
 	"go.qbxhub.com/agentkit-go/core/run"
 	"go.qbxhub.com/agentkit-go/internal/schema"
 	"go.qbxhub.com/agentkit-go/port"
@@ -57,6 +59,43 @@ type Config struct {
 	RuntimeContext func(ctx context.Context, p run.Principal) string
 	// Context 是上下文压缩与工具输出截断配置。
 	Context contextmgr.Config
+	// Knowledge 配置检索增强（RAG）；为空时不检索。
+	Knowledge *KnowledgeConfig
+}
+
+// RetrievalMode 决定何时检索。
+type RetrievalMode string
+
+const (
+	// RetrieveByTool 提供内置 knowledge_search 工具，由模型决定何时检索（默认）。
+	RetrieveByTool RetrievalMode = "tool"
+	// RetrieveAuto 在每次新运行开始时用用户输入检索一次，资料放进本轮用户消息。
+	RetrieveAuto RetrievalMode = "auto"
+	// RetrieveBoth 同时启用以上两种。
+	RetrieveBoth RetrievalMode = "both"
+)
+
+// KnowledgeConfig 是检索增强配置。
+type KnowledgeConfig struct {
+	Retriever knowledge.Retriever
+	Mode      RetrievalMode
+	// TopK 默认 5；MinScore 过滤低相关片段。
+	TopK     int
+	MinScore float64
+	// MaxChunkChars 是交给模型的单片最大字符数，默认 800。
+	MaxChunkChars int
+	// Filter 按发起人生成检索过滤条件（如 {"tenant": p.Tenant}），用于租户 / 权限隔离。
+	Filter func(ctx context.Context, p run.Principal) map[string]string
+	// Description 覆盖 knowledge_search 工具描述（建议写明知识库覆盖的范围）。
+	Description string
+}
+
+func (k *KnowledgeConfig) uses(m RetrievalMode) bool {
+	mode := k.Mode
+	if mode == "" {
+		mode = RetrieveByTool
+	}
+	return mode == m || mode == RetrieveBoth
 }
 
 // Request 是单次执行请求。
@@ -122,6 +161,19 @@ func New(cfg Config) (*Runner, error) {
 	if cfg.ApprovalTTL <= 0 {
 		cfg.ApprovalTTL = defaultApprovalTTL
 	}
+	if k := cfg.Knowledge; k != nil {
+		if k.Retriever == nil {
+			return nil, errors.New("runner: Knowledge.Retriever is required")
+		}
+		kc := *k
+		if kc.TopK <= 0 {
+			kc.TopK = 5
+		}
+		if kc.MaxChunkChars <= 0 {
+			kc.MaxChunkChars = 800
+		}
+		cfg.Knowledge = &kc
+	}
 	r := &Runner{
 		cfg:        cfg,
 		ctxCfg:     cfg.Context.WithDefaults(),
@@ -134,7 +186,7 @@ func New(cfg Config) (*Runner, error) {
 		if spec.Name == "" {
 			return nil, errors.New("runner: tool name is empty")
 		}
-		if spec.Name == WaitToolName || spec.Name == contextmgr.LoadSkillToolName {
+		if spec.Name == WaitToolName || spec.Name == contextmgr.LoadSkillToolName || spec.Name == contextmgr.KnowledgeToolName {
 			return nil, fmt.Errorf("runner: tool name %q is reserved", spec.Name)
 		}
 		if _, dup := r.tools[spec.Name]; dup {
@@ -271,6 +323,7 @@ func (l *loop) run(ctx context.Context) Outcome {
 		if err := l.lockSkills(ctx); err != nil {
 			return l.fail(err)
 		}
+		l.autoRetrieve(ctx)
 		l.injectRuntimeContext(ctx)
 	}
 	l.selectTools(ctx)
@@ -377,6 +430,54 @@ func (l *loop) lockSkills(ctx context.Context) error {
 	return nil
 }
 
+// retrieve 执行一次检索并生成事件（检索失败不终止运行，错误写入事件）。
+func (l *loop) retrieve(ctx context.Context, mode, query string, topK int) ([]knowledge.Chunk, run.Event) {
+	k := l.r.cfg.Knowledge
+	q := knowledge.Query{Text: query, TopK: topK, MinScore: k.MinScore}
+	if k.Filter != nil {
+		q.Filter = k.Filter(ctx, l.req.Principal)
+	}
+	chunks, err := k.Retriever.Retrieve(ctx, q)
+	info := &run.Retrieval{Mode: mode, Query: query}
+	if err != nil {
+		info.Error = err.Error()
+		chunks = nil
+	}
+	for i, c := range chunks {
+		info.Chunks = append(info.Chunks, run.RetrievedRef{Index: i + 1, ID: c.ID, DocID: c.DocID, Title: c.Title, Source: c.Source, Score: c.Score})
+	}
+	return chunks, run.Event{Type: run.EventKnowledgeRetrieved, Step: l.step, Retrieval: info}
+}
+
+// autoRetrieve 用本轮用户输入检索，把资料放进本轮第一条用户消息（位于运行时信息之后、用户输入之前）。
+func (l *loop) autoRetrieve(ctx context.Context) {
+	k := l.r.cfg.Knowledge
+	if k == nil || !k.uses(RetrieveAuto) || l.turnStart >= len(l.msgs) || l.msgs[l.turnStart].Role != conversation.RoleUser {
+		return
+	}
+	m := &l.msgs[l.turnStart]
+	query := strings.TrimSpace(m.Text())
+	if query == "" {
+		return
+	}
+	chunks, ev := l.retrieve(ctx, string(RetrieveAuto), query, k.TopK)
+	l.emit(ev)
+	if len(chunks) == 0 {
+		return
+	}
+	l.markUntrusted(contextmgr.KnowledgeToolName)
+	text := contextmgr.RetrievedContext(wrapUntrusted(rag.Render(chunks, k.MaxChunkChars)))
+	m.Parts = append([]conversation.ContentPart{conversation.TextPart(text)}, m.Parts...)
+}
+
+func (l *loop) markUntrusted(source string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if !slices.Contains(l.untrusted, source) {
+		l.untrusted = append(l.untrusted, source)
+	}
+}
+
 // injectRuntimeContext 把动态信息放进本轮第一条用户消息的开头。
 func (l *loop) injectRuntimeContext(ctx context.Context) {
 	f := l.r.cfg.RuntimeContext
@@ -470,6 +571,9 @@ func (l *loop) selectTools(ctx context.Context) {
 	if len(l.skills) > 0 {
 		names = append(names, contextmgr.LoadSkillToolName)
 	}
+	if k := l.r.cfg.Knowledge; k != nil && k.uses(RetrieveByTool) {
+		names = append(names, contextmgr.KnowledgeToolName)
+	}
 	slices.Sort(names)
 	for _, name := range names {
 		switch name {
@@ -478,6 +582,9 @@ func (l *loop) selectTools(ctx context.Context) {
 			continue
 		case contextmgr.LoadSkillToolName:
 			l.specs = append(l.specs, l.loadSkillSpec())
+			continue
+		case contextmgr.KnowledgeToolName:
+			l.specs = append(l.specs, l.r.knowledgeSpec())
 			continue
 		}
 		t := l.r.tools[name]
@@ -603,6 +710,9 @@ func (l *loop) invoke(ctx context.Context, call conversation.ToolCall) (cr callR
 	if call.Name == contextmgr.LoadSkillToolName && len(l.skills) > 0 {
 		return l.loadSkill(ctx, call)
 	}
+	if k := l.r.cfg.Knowledge; call.Name == contextmgr.KnowledgeToolName && k != nil && k.uses(RetrieveByTool) {
+		return l.knowledgeSearch(ctx, call)
+	}
 	t, ok := l.visible[call.Name]
 	if !ok {
 		return fail(fmt.Errorf("unknown tool %q", call.Name))
@@ -633,7 +743,7 @@ func (l *loop) invoke(ctx context.Context, call conversation.ToolCall) (cr callR
 		return callResult{result: errorResult(call, err)}, false
 	}
 
-	tctx := capability.WithCallInfo(ctx, capability.CallInfo{RunID: l.req.RunID, ToolCallID: call.ID})
+	tctx := run.WithPrincipal(capability.WithCallInfo(ctx, capability.CallInfo{RunID: l.req.RunID, ToolCallID: call.ID}), l.req.Principal)
 	resp, err := safeCall(tctx, t, call.Arguments)
 	if err != nil {
 		return fail(err)
@@ -766,7 +876,7 @@ func (r *Runner) ExecApproved(ctx context.Context, req ExecApprovedRequest) run.
 			return errorResult(call, err)
 		}
 	}
-	tctx := capability.WithCallInfo(ctx, capability.CallInfo{RunID: ap.RunID, ToolCallID: ap.ToolCallID, Approver: ap.Approver})
+	tctx := run.WithPrincipal(capability.WithCallInfo(ctx, capability.CallInfo{RunID: ap.RunID, ToolCallID: ap.ToolCallID, Approver: ap.Approver}), req.Principal)
 	resp, err := safeCall(tctx, t, call.Arguments)
 	if err != nil {
 		return errorResult(call, err)
@@ -776,6 +886,50 @@ func (r *Runner) ExecApproved(ctx context.Context, req ExecApprovedRequest) run.
 		content = wrapUntrusted(content)
 	}
 	return run.ToolResult{ToolCallID: call.ID, Name: call.Name, Content: content, Untrusted: resp.Untrusted}
+}
+
+func (r *Runner) knowledgeSpec() capability.ToolSpec {
+	desc := r.cfg.Knowledge.Description
+	if desc == "" {
+		desc = "在知识库中检索与问题相关的资料。回答业务问题、需要依据文档时先调用；引用资料时用 [编号] 标注。"
+	}
+	return capability.ToolSpec{
+		Name:        contextmgr.KnowledgeToolName,
+		Description: desc,
+		Parameters: json.RawMessage(`{"type":"object","properties":{` +
+			`"query":{"type":"string","description":"检索语句，写成完整的问题或关键词组合"},` +
+			`"top_k":{"type":"integer","minimum":1,"maximum":20,"description":"返回片段数，默认 5"}},` +
+			`"required":["query"],"additionalProperties":false}`),
+	}
+}
+
+// knowledgeSearch 执行模型发起的检索，结果作为不可信数据返回。
+func (l *loop) knowledgeSearch(ctx context.Context, call conversation.ToolCall) (callResult, bool) {
+	var in struct {
+		Query string `json:"query"`
+		TopK  int    `json:"top_k"`
+	}
+	if err := json.Unmarshal(call.Arguments, &in); err != nil || strings.TrimSpace(in.Query) == "" {
+		return callResult{result: errorResult(call, errors.New("invalid arguments: query is required"))}, true
+	}
+	k := l.r.cfg.Knowledge
+	topK := k.TopK
+	if in.TopK > 0 {
+		topK = min(in.TopK, 20)
+	}
+	chunks, ev := l.retrieve(ctx, string(RetrieveByTool), in.Query, topK)
+	cr := callResult{events: []run.Event{ev}}
+	if ev.Retrieval.Error != "" {
+		cr.result = errorResult(call, fmt.Errorf("knowledge search failed: %s", ev.Retrieval.Error))
+		return cr, true
+	}
+	content := "知识库中没有找到相关资料。"
+	if len(chunks) > 0 {
+		l.markUntrusted(call.Name)
+		content = wrapUntrusted(rag.Render(chunks, k.MaxChunkChars))
+	}
+	cr.result = run.ToolResult{ToolCallID: call.ID, Name: call.Name, Content: content, Untrusted: len(chunks) > 0}
+	return cr, false
 }
 
 func (l *loop) loadSkillSpec() capability.ToolSpec {

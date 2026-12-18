@@ -70,6 +70,56 @@ ag, err := agentkit.New("support",
 - **三级压缩**（只动历史轮次，本轮不动）：一级折叠老轮次中超过 2KB 的工具输出与已读 Skill 正文；二级用轻量模型把早期轮次并入固定槽位的结构化摘要，摘要与游标写回会话；三级按整轮裁剪，只在本次运行生效，事件 `Level=3` 供告警。
 - 单次工具输出默认上限 32KB，超出时保留头尾。
 
+### 知识检索（RAG）
+
+```go
+store, _ := pgvector.New(db, pgvector.Config{Dimensions: 1024}) // 或 qdrant.New(...)，或 agentkit.NewMemoryVectorStore()
+emb, _ := openai.NewEmbedder(openai.EmbedderConfig{BaseURL: baseURL, APIKey: key, Model: "text-embedding-v4"})
+
+ix := &agentkit.Indexer{Embedder: emb, Store: store} // 按段落 / 句子切分、向量化、按文档覆盖写入
+_, _ = ix.Index(ctx, agentkit.Document{ID: "refund", Title: "退款政策", Source: "kb/refund.md", Text: text,
+	Metadata: map[string]string{"tenant": "t1"}})
+
+ag, _ := agentkit.New("support",
+	agentkit.WithKnowledge(agentkit.KnowledgeConfig{
+		Retriever: &agentkit.VectorRetriever{Embedder: emb, Store: store},
+		Mode:      agentkit.RetrieveByTool, // 默认：内置 knowledge_search 工具；RetrieveAuto：运行开始先检索
+		Filter: func(ctx context.Context, p agentkit.Principal) map[string]string {
+			return map[string]string{"tenant": p.Tenant} // 按发起人隔离
+		},
+	}),
+)
+```
+
+- 资料带编号与来源交给模型，标注为外部数据（防间接 Prompt 注入）；`knowledge_retrieved` 事件给出命中的文档，用于展示引用，并写入审计（只记文档 ID，不记正文）。
+- 自动检索的资料放进本轮用户消息，系统提示前缀不变；老轮次的检索资料与 `knowledge_search` 结果在上下文压缩时被折叠。
+- 检索失败不会终止运行，错误写入事件，模型照常回答。
+- `Retriever` 是开放接口：可以接关键词检索、混合检索或托管知识库服务；`VectorStore` 的实现可用 `agenttest.VectorStoreContract` 校验。
+
+### 流式语音转写
+
+```go
+asr, _ := qwen.NewRealtime(qwen.RealtimeConfig{APIKey: key}) // contrib/speech/qwen
+sess, _ := transcribe.Open(ctx, transcribe.Config{Transcriber: asr})
+in, _ := transcribe.NewInput(48000, 2, 100*time.Millisecond) // 任意采样率 / 声道 → 16kHz 单声道帧
+
+go func() {
+	for ev, err := range sess.Events() { // partial / final 按 Segment.ID 原地替换
+	}
+}()
+for _, fr := range in.Write(micPCM) {
+	_ = sess.Send(ctx, fr)
+}
+_ = sess.Close(ctx)
+
+// 会后：录音文件转写拿说话人，回填到实时字幕
+batch, _ := qwen.NewBatch(qwen.BatchConfig{APIKey: key})
+segs, _ := batch.Transcribe(ctx, audioURL, speech.BatchOptions{Diarization: true})
+aligned := speech.AlignSpeakers(sess.Transcript(), segs)
+```
+
+会话层保证输出**不丢、不重、时间轴单调连续**：按帧序号去重，断线后撤回未完结的 partial 并从最后一个 final 之后续传，单连接接近厂商时长上限时先收尾再续接，帧序号有空洞时补静音。
+
 运行实体默认保存在进程内存（各业务包内的 `Memory*` 实现）。多副本部署时，用 `WithStores` 换成共享存储，主从 Agent 树要使用同一组存储。
 
 ## 目录结构
@@ -82,32 +132,53 @@ ag, err := agentkit.New("support",
 | `core/conversation/` | 会话上下文：多模态 `Message`、`Session` 轮次与等待标记；`SessionRepository` 接口及 `MemorySessionRepository` |
 | `core/capability/` | 工具定义；`Skill`、`SKILL.md` 解析、`SkillProvider` 及 `FSSkillProvider`（embed.FS）/ `MemorySkillProvider`（热更新） |
 | `core/speech/` | 语音转写领域模型与说话人对齐 |
-| `port/` | 外部能力端口：`LLM`、`Transcriber`、`PolicyEngine`、`Observer`、`AuditLogger`、`Redactor`、`PrincipalCodec` 等 |
-| `app/` | 应用用例：`runner`（ReAct 循环、审批单创建、`wait_for_approvals`）、`engine`（运行生命周期、续读、审批恢复、子 Agent、会话）、`contextmgr`（前缀组装、Token 估算、三级压缩）、`projection`（事件 → 事件流 / 审计 / 观测） |
-| `adapter/` | 零依赖适配器：`openai`（OpenAI 兼容流式接口，含 Ollama）、`slogobs` |
-| `internal/` | `schema`（反射推导 JSON Schema）、`clone`（内存实现共用的深拷贝） |
-| `agenttest/` | 测试替身：`MockScriptedLLM` 等 |
+| `core/knowledge/` | 知识上下文：`Document`、`Chunk`、`Query`、`Splitter`；`Retriever` / `VectorStore` 接口及 `MemoryVectorStore` |
+| `port/` | 外部能力端口：`LLM`、`Embedder`、`Transcriber`、`PolicyEngine`、`Observer`、`AuditLogger`、`Redactor`、`PrincipalCodec` 等 |
+| `app/` | 应用用例：`transcribe`（流式转写会话：去重、断线续传、自动续接、时间轴换算；`Input` 重采样分帧）、`runner`（ReAct 循环、审批单创建、`wait_for_approvals`）、`engine`（运行生命周期、续读、审批恢复、子 Agent、会话）、`contextmgr`（前缀组装、Token 估算、三级压缩）、`rag`（`VectorRetriever`、`Indexer`、检索结果渲染）、`projection`（事件 → 事件流 / 审计 / 观测） |
+| `adapter/` | 零依赖适配器：`openai`（OpenAI 兼容流式对话与 `/embeddings` 向量化，含百炼兼容模式、Ollama）、`slogobs` |
+| `internal/` | `schema`（反射推导 JSON Schema）、`clone`（内存实现共用的深拷贝）、`audio`（PCM16 声道混合、多相 sinc 流式重采样、定长分帧） |
+| `agenttest/` | 测试替身：`MockScriptedLLM`、`FakeTranscriber`（可注入断线与单连接时长上限）、`TranscriberContract`（各转写适配器共用的契约测试集）、`LoadWAVFrames`、`HashEmbedder`（离线确定性向量化）、`VectorStoreContract`（向量存储契约测试集）；`Recorder`（录制真实模型交互，支持采样与脱敏）与 `ReplayLLM`（按录制回放，`Strict` 校验请求一致） |
+| `contrib/` | 独立子模块（各自的 `go.mod`，按需引入第三方依赖），见下文 |
 | `examples/` | 示例程序 |
 | `scripts/check_deps.sh` | CI 门禁：零依赖 + 分层依赖方向 |
 
 目录只包含已实现的代码；后续能力（见下方进度）的包会随实现一起加入。
+
+### contrib 子模块
+
+| 模块 | 说明 | 第三方依赖 |
+| :--- | :--- | :--- |
+| `contrib/pgvector` | PostgreSQL + pgvector 向量存储：`CreateSchema`（表、jsonb GIN 与 HNSW 余弦索引）、批量 upsert、元数据过滤、`EfSearch` / `IterativeScan` 应对过滤后结果不足 | 无（驱动由调用方注册；集成测试用 `pgx`） |
+| `contrib/qdrant` | Qdrant 向量存储（REST，Query API，1.10+）：`EnsureCollection`、`CreateMetadataIndex`、确定性 UUID 点 ID、payload 过滤 | 无 |
+| `contrib/sqltool` | 只读多方言 SQL 工具（MySQL / PostgreSQL / SQLite）：只读事务、`BasicGuard` 词法守卫（按所有方言的字符串解释分别检查）、强制 `LIMIT`、超时、单元格截断、`OnTx` 租户钩子、大结果集 `Exporter` | 无（驱动由调用方注册；测试用 `modernc.org/sqlite`） |
+| `contrib/otel` | OpenTelemetry `gen_ai.*` 链路（审批恢复以 Span Link 关联、子 Agent 嵌套在父工具 span 下）与指标（时长、步数、Token 含缓存、TTFT、工具时长、审批、压缩），默认不采集原文 | `go.opentelemetry.io/otel` |
+| `contrib/mcp` | 把 MCP 服务端工具桥接为 agentkit 工具：按注解推断读 / 写 / 破坏性，走本地 Schema 校验、风控与审批，结果默认不可信 | `github.com/modelcontextprotocol/go-sdk` |
+| `contrib/sandbox` | 远程 Python 沙箱客户端与工具：同一运行复用沙箱会话，挂起等待审批时快照并释放、恢复后还原 | 无 |
+| `contrib/speech/qwen` | 百炼语音识别：`Realtime`（Paraformer 实时 WebSocket 协议）实现 `Transcriber`，`Batch`（录音文件异步任务，说话人分离）实现 `BatchTranscriber` | `github.com/coder/websocket` |
+| `contrib/speech/openai` | OpenAI 语音转写：`Realtime`（转写会话，默认 `gpt-live-transcribe`；本地停顿检测 commit 或服务端 VAD，按 commit 顺序输出 final，内部 16k→24k 重采样）、`Batch`（`gpt-4o-transcribe-diarize` + `diarized_json`，带说话人） | `github.com/coder/websocket` |
+| `contrib/eval` | 离线批量评测：JSONL 评测集、规则判定与 LLM 评审、JSON / Markdown 报告、基线回归对比、`Main` 命令行入口 | 无 |
+
+contrib 模块在开发期通过 `replace` 指向本仓库根模块；`make ci` 会逐个执行 `go mod tidy -diff`、vet 与 race 测试。
+工具内可用 `agentkit.PrincipalFrom(ctx)` 取得发起人身份（审批后执行同样是发起人），`agentkit.MultiObserver` 组合多个观测器。
 
 ## 当前进度
 
 | 里程碑 | 状态 |
 | :--- | :--- |
 | M1 最小可用内核 | 已完成：多模态消息模型、Schema 推导与校验（工具参数、`Generate[T]` 输出）、ReAct 循环（并发工具 / 共享预算 / 错误熔断）、OpenAI 兼容流式适配器、`CanUse` 权限过滤、`slogobs`、`MockScriptedLLM`；对真实模型的验证见 `make ollama-test` |
-| M1.5 语音转写 | `core/speech`、`AlignSpeakers` 与转写端口已就绪；音频重采样、转写会话层、千问适配器待开发 |
+| M1.5 语音转写 | 已完成：`core/speech` 与 `AlignSpeakers`、`internal/audio` 重采样与分帧、`app/transcribe` 会话层（去重 / 断线续传 / 自动续接）、`FakeTranscriber`、`contrib/speech/qwen`（实时 + 录音文件说话人分离）；真实服务验证见 `make contrib-integration` |
 | M2 运行实体与审批 | 已完成：Run / Approval / Session 仓储与内存实现（乐观锁、CAS 抢占）、`Start` / `Subscribe` 序号续读与心跳、`AsSubAgentTool`、Async / Sync 双模审批（`wait_for_approvals`、`PrincipalCodec`、改参复核、`BeforeResume`、TTL 过期）、事件统一投影到事件流 / `AuditLogger`（`Redactor` 脱敏）/ `Observer` |
 | M3 上下文与 Skill | 已完成：动静分离组装（`<runtime_context>`）、回差水位与三级压缩（折叠 / 摘要游标 / 整轮裁剪）、版本化 `SKILL.md`（`embed.FS` 与热更新 Provider、运行内版本锁定）与 `load_skill` |
-| M4 生态与质量 | 待开发：`contrib/*` 子模块（OpenAI 语音、SQL、沙箱、OTel、MCP、评测） |
+| M4 生态与质量 | 已完成：`contrib/speech/openai`（与 `qwen` 共用 `TranscriberContract` 契约测试集）、`contrib/sqltool`、`contrib/otel`、`contrib/mcp`、`contrib/sandbox`、`contrib/eval`，`agenttest` 录制回放；待办：发布 `v1.0.0` |
+| RAG 知识检索 | 已完成（设计文档外新增）：`core/knowledge`、`Embedder` 端口与 OpenAI 兼容实现、`app/rag`、`knowledge_search` 工具与自动检索、按发起人过滤、引用事件与审计、压缩折叠；`contrib/pgvector`、`contrib/qdrant`（与内存实现共用 `VectorStoreContract`） |
 | M5 实时语音对话 | 待开发 |
 
 ## 开发
 
 ```bash
-make ci          # gofmt + vet + 依赖门禁 + 示例编译 + race 测试
+make ci          # gofmt + vet + 依赖门禁 + 示例编译 + race 测试 + 各 contrib 子模块
 make integration # 真实调用外部 API 的测试（//go:build integration）
+make contrib-integration # contrib 子模块的真实调用测试（如百炼语音识别）
 make ollama-test # 本地 Ollama（OpenAI 兼容接口）集成测试，未启动时自动跳过
 ```
 

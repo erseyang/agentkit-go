@@ -234,3 +234,32 @@ func TestSessionCompactionAdvancesCursor(t *testing.T) {
 		t.Fatalf("fourth request = %+v", fourth)
 	}
 }
+
+func TestToolSeesInitiatorAfterApproval(t *testing.T) {
+	ctx := context.Background()
+	var seen []agentkit.Principal
+	tool := agentkit.NewTool("refund", "退款", func(ctx context.Context, in refundArgs) (string, error) {
+		p, _ := agentkit.PrincipalFrom(ctx)
+		seen = append(seen, p)
+		return "ok", nil
+	}, agentkit.WithActionKind(agentkit.ActionWrite), agentkit.BlockOnApproval())
+	llm := agenttest.NewMockScriptedLLM(
+		agenttest.ToolReply(agenttest.Call("c1", "refund", refundArgs{"SO-1", 1})),
+		agenttest.TextReply("完成"),
+	)
+	ag := mustAgent(t, "support", agentkit.WithLLM(llm), agentkit.WithTools(tool),
+		agentkit.WithPolicy(approveTool("refund", agentkit.ApprovalSync)))
+	res, err := ag.Run(ctx, agentkit.RunRequest{Input: "退款", Principal: agentkit.Principal{Subject: "alice", Tenant: "t1"}})
+	if err != nil || res.Status != agentkit.RunWaiting {
+		t.Fatalf("%v %+v", err, res)
+	}
+	if _, err := ag.Decide(ctx, res.ApprovalIDs[0], agentkit.Decision{Approve: true, Approver: "boss"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ag.ResumeRun(ctx, res.RunID); err != nil {
+		t.Fatal(err)
+	}
+	if len(seen) != 1 || seen[0].Subject != "alice" || seen[0].Tenant != "t1" {
+		t.Fatalf("tool must run as the initiator: %+v", seen)
+	}
+}

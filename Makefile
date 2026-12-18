@@ -1,4 +1,4 @@
-.PHONY: all fmt vet test race deps examples integration ollama-test ci
+.PHONY: all fmt vet test race deps examples integration ollama-test contrib contrib-tidy contrib-integration ci
 
 all: ci
 
@@ -32,4 +32,20 @@ integration:
 ollama-test:
 	@$(LOAD_ENV) go test -tags integration -count=1 -run Ollama -v ./adapter/openai/
 
-ci: fmt vet deps examples race
+# contrib/* 是独立子模块（各自的 go.mod 与第三方依赖），根目录的 ./... 不包含它们。
+CONTRIB := $(shell find contrib -name go.mod -exec dirname {} \; 2>/dev/null | sort)
+
+contrib:
+	@set -e; for m in $(CONTRIB); do \
+		echo "== $$m"; \
+		(cd $$m && go mod tidy -diff && go vet ./... && go test -race ./...); \
+	done
+
+contrib-tidy:
+	@for m in $(CONTRIB); do (cd $$m && go mod tidy); done
+
+# contrib 子模块的真实调用测试（如百炼语音识别），配置见 .env
+contrib-integration:
+	@$(LOAD_ENV) set -e; for m in $(CONTRIB); do (cd $$m && go test -tags integration -count=1 -v -run Integration ./...); done
+
+ci: fmt vet deps examples race contrib

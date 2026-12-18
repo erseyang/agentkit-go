@@ -185,3 +185,31 @@ func TestSummaryAfterDropAdvancesPastDroppedTurns(t *testing.T) {
 		t.Fatalf("state compacted=%d dropped=%d", st.Compacted, st.Dropped)
 	}
 }
+
+func TestCompactFoldsKnowledge(t *testing.T) {
+	doc := strings.Repeat("资料", 200)
+	first := conversation.Message{Role: conversation.RoleUser, Parts: []conversation.ContentPart{
+		conversation.TextPart(contextmgr.RetrievedContext(doc)), conversation.TextPart("问题一"),
+	}}
+	msgs := []conversation.Message{
+		first,
+		{Role: conversation.RoleAssistant, ToolCalls: []conversation.ToolCall{{ID: "k1", Name: contextmgr.KnowledgeToolName}}},
+		conversation.NewToolResult("k1", contextmgr.KnowledgeToolName, "[1] 来源：kb "+doc),
+		asst("回答一"),
+	}
+	st := &contextmgr.State{Messages: append(msgs, user("本轮")), TurnStart: len(msgs)}
+	cfg := contextmgr.Config{ContextWindow: 2000, BytesPerToken: 1, SafetyFactor: 1}
+	info := contextmgr.NewCompactor(cfg, contextmgr.NewEstimator(cfg, 0)).Compact(context.Background(), st, nil)
+	if info == nil || info.Level != 1 || info.Folded != 2 {
+		t.Fatalf("info = %+v", info)
+	}
+	if p := st.Messages[0].Parts; !strings.Contains(p[0].Text, "知识资料已折叠") || p[1].Text != "问题一" {
+		t.Fatalf("user parts = %+v", p)
+	}
+	if !strings.Contains(st.Messages[2].Text(), "知识检索结果已折叠") {
+		t.Fatalf("tool result = %q", st.Messages[2].Text())
+	}
+	if first.Parts[0].Text == st.Messages[0].Parts[0].Text {
+		t.Fatal("folding must not mutate the caller's message parts")
+	}
+}
