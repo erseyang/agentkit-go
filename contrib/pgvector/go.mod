@@ -6,7 +6,7 @@ toolchain go1.25.13
 
 require (
 	github.com/jackc/pgx/v5 v5.7.6
-	go.qbxhub.com/agentkit-go v0.0.0
+	go.qbxhub.com/agentkit-go v0.9.1
 )
 
 require (
@@ -17,6 +17,3 @@ require (
 	golang.org/x/sync v0.13.0 // indirect
 	golang.org/x/text v0.24.0 // indirect
 )
-
-// 开发期指向本仓库根模块；发布时随根模块打 tag 后去掉。
-replace go.qbxhub.com/agentkit-go => ../..

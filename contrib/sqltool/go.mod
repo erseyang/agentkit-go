@@ -5,7 +5,7 @@ go 1.23.0
 toolchain go1.25.13
 
 require (
-	go.qbxhub.com/agentkit-go v0.0.0
+	go.qbxhub.com/agentkit-go v0.9.1
 	modernc.org/sqlite v1.38.2
 )
 
@@ -21,6 +21,3 @@ require (
 	modernc.org/mathutil v1.7.1 // indirect
 	modernc.org/memory v1.11.0 // indirect
 )
-
-// 开发期指向本仓库根模块；发布时随根模块打 tag 后去掉。
-replace go.qbxhub.com/agentkit-go => ../..

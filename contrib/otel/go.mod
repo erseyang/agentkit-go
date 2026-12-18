@@ -10,7 +10,7 @@ require (
 	go.opentelemetry.io/otel/sdk v1.38.0
 	go.opentelemetry.io/otel/sdk/metric v1.38.0
 	go.opentelemetry.io/otel/trace v1.38.0
-	go.qbxhub.com/agentkit-go v0.0.0
+	go.qbxhub.com/agentkit-go v0.9.1
 )
 
 require (
@@ -20,6 +20,3 @@ require (
 	go.opentelemetry.io/auto/sdk v1.1.0 // indirect
 	golang.org/x/sys v0.35.0 // indirect
 )
-
-// 开发期指向本仓库根模块；发布时随根模块打 tag 后去掉。
-replace go.qbxhub.com/agentkit-go => ../..
