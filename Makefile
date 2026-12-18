@@ -1,4 +1,4 @@
-.PHONY: all fmt vet test race deps examples integration ollama-test contrib contrib-tidy ci
+.PHONY: all fmt vet test race deps examples integration ollama-test contrib contrib-tidy contrib-integration ci
 
 all: ci
 
@@ -43,5 +43,9 @@ contrib:
 
 contrib-tidy:
 	@for m in $(CONTRIB); do (cd $$m && go mod tidy); done
+
+# contrib 子模块的真实调用测试（如百炼语音识别），配置见 .env
+contrib-integration:
+	@$(LOAD_ENV) set -e; for m in $(CONTRIB); do (cd $$m && go test -tags integration -count=1 -v -run Integration ./...); done
 
 ci: fmt vet deps examples race contrib
