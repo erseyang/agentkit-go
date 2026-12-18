@@ -618,3 +618,10 @@ func frames(fs []audio.Frame) []speech.AudioFrame {
 	}
 	return out
 }
+
+// Resampler 是流式单声道 PCM16 重采样器（多相 Blackman-sinc 低通，分块写入与一次写入结果一致）。
+// 厂商要求的采样率不是 16kHz 时，适配器用它在发送前转换。
+type Resampler = audio.Resampler
+
+// NewResampler 创建 from → to 的重采样器。
+func NewResampler(from, to int) (*Resampler, error) { return audio.NewResampler(from, to) }

@@ -110,7 +110,7 @@ aligned := speech.AlignSpeakers(sess.Transcript(), segs)
 | `app/` | 应用用例：`transcribe`（流式转写会话：去重、断线续传、自动续接、时间轴换算；`Input` 重采样分帧）、`runner`（ReAct 循环、审批单创建、`wait_for_approvals`）、`engine`（运行生命周期、续读、审批恢复、子 Agent、会话）、`contextmgr`（前缀组装、Token 估算、三级压缩）、`projection`（事件 → 事件流 / 审计 / 观测） |
 | `adapter/` | 零依赖适配器：`openai`（OpenAI 兼容流式接口，含 Ollama）、`slogobs` |
 | `internal/` | `schema`（反射推导 JSON Schema）、`clone`（内存实现共用的深拷贝）、`audio`（PCM16 声道混合、多相 sinc 流式重采样、定长分帧） |
-| `agenttest/` | 测试替身：`MockScriptedLLM`、`FakeTranscriber`（可注入断线与单连接时长上限）；`Recorder`（录制真实模型交互，支持采样与脱敏）与 `ReplayLLM`（按录制回放，`Strict` 校验请求一致） |
+| `agenttest/` | 测试替身：`MockScriptedLLM`、`FakeTranscriber`（可注入断线与单连接时长上限）、`TranscriberContract`（各转写适配器共用的契约测试集）、`LoadWAVFrames`；`Recorder`（录制真实模型交互，支持采样与脱敏）与 `ReplayLLM`（按录制回放，`Strict` 校验请求一致） |
 | `contrib/` | 独立子模块（各自的 `go.mod`，按需引入第三方依赖），见下文 |
 | `examples/` | 示例程序 |
 | `scripts/check_deps.sh` | CI 门禁：零依赖 + 分层依赖方向 |
@@ -126,6 +126,7 @@ aligned := speech.AlignSpeakers(sess.Transcript(), segs)
 | `contrib/mcp` | 把 MCP 服务端工具桥接为 agentkit 工具：按注解推断读 / 写 / 破坏性，走本地 Schema 校验、风控与审批，结果默认不可信 | `github.com/modelcontextprotocol/go-sdk` |
 | `contrib/sandbox` | 远程 Python 沙箱客户端与工具：同一运行复用沙箱会话，挂起等待审批时快照并释放、恢复后还原 | 无 |
 | `contrib/speech/qwen` | 百炼语音识别：`Realtime`（Paraformer 实时 WebSocket 协议）实现 `Transcriber`，`Batch`（录音文件异步任务，说话人分离）实现 `BatchTranscriber` | `github.com/coder/websocket` |
+| `contrib/speech/openai` | OpenAI 语音转写：`Realtime`（转写会话，默认 `gpt-live-transcribe`；本地停顿检测 commit 或服务端 VAD，按 commit 顺序输出 final，内部 16k→24k 重采样）、`Batch`（`gpt-4o-transcribe-diarize` + `diarized_json`，带说话人） | `github.com/coder/websocket` |
 | `contrib/eval` | 离线批量评测：JSONL 评测集、规则判定与 LLM 评审、JSON / Markdown 报告、基线回归对比、`Main` 命令行入口 | 无 |
 
 contrib 模块在开发期通过 `replace` 指向本仓库根模块；`make ci` 会逐个执行 `go mod tidy -diff`、vet 与 race 测试。
@@ -139,7 +140,7 @@ contrib 模块在开发期通过 `replace` 指向本仓库根模块；`make ci` 
 | M1.5 语音转写 | 已完成：`core/speech` 与 `AlignSpeakers`、`internal/audio` 重采样与分帧、`app/transcribe` 会话层（去重 / 断线续传 / 自动续接）、`FakeTranscriber`、`contrib/speech/qwen`（实时 + 录音文件说话人分离）；真实服务验证见 `make contrib-integration` |
 | M2 运行实体与审批 | 已完成：Run / Approval / Session 仓储与内存实现（乐观锁、CAS 抢占）、`Start` / `Subscribe` 序号续读与心跳、`AsSubAgentTool`、Async / Sync 双模审批（`wait_for_approvals`、`PrincipalCodec`、改参复核、`BeforeResume`、TTL 过期）、事件统一投影到事件流 / `AuditLogger`（`Redactor` 脱敏）/ `Observer` |
 | M3 上下文与 Skill | 已完成：动静分离组装（`<runtime_context>`）、回差水位与三级压缩（折叠 / 摘要游标 / 整轮裁剪）、版本化 `SKILL.md`（`embed.FS` 与热更新 Provider、运行内版本锁定）与 `load_skill` |
-| M4 生态与质量 | 已完成：`contrib/sqltool`、`contrib/otel`、`contrib/mcp`、`contrib/sandbox`、`contrib/eval`，`agenttest` 录制回放；待办：`contrib/speech/openai`、发布 `v1.0.0` |
+| M4 生态与质量 | 已完成：`contrib/speech/openai`（与 `qwen` 共用 `TranscriberContract` 契约测试集）、`contrib/sqltool`、`contrib/otel`、`contrib/mcp`、`contrib/sandbox`、`contrib/eval`，`agenttest` 录制回放；待办：发布 `v1.0.0` |
 | M5 实时语音对话 | 待开发 |
 
 ## 开发

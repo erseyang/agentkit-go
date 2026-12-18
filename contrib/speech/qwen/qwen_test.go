@@ -13,6 +13,7 @@ import (
 
 	"github.com/coder/websocket"
 
+	"go.qbxhub.com/agentkit-go/agenttest"
 	"go.qbxhub.com/agentkit-go/app/transcribe"
 	"go.qbxhub.com/agentkit-go/core/speech"
 )
@@ -160,6 +161,14 @@ func TestRealtimeProtocolThroughSession(t *testing.T) {
 		fmt.Sprint(params["language_hints"]) != "[zh]" || fake.audio != 16000 {
 		t.Fatalf("run-task = %+v auth=%q audio=%d", fake.runTasks[0], fake.auth, fake.audio)
 	}
+}
+
+func TestRealtimeContract(t *testing.T) {
+	fake := &fakeRealtime{}
+	srv := httptest.NewServer(fake.handler(t))
+	defer srv.Close()
+	rt, _ := NewRealtime(RealtimeConfig{APIKey: "k", URL: wsURL(srv)})
+	agenttest.TranscriberContract{Transcriber: rt, Frames: agenttest.SilentFrames(9, 50*time.Millisecond, 16000), WantFinals: 2}.Run(t)
 }
 
 func TestRealtimeTaskFailed(t *testing.T) {
