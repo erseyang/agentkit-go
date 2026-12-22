@@ -45,34 +45,121 @@ err = ag.Resume(ctx, runID) // Sync 审批全部决策后恢复，事件续写�
 
 子 Agent 用 `agentkit.AsSubAgentTool(child, "描述")` 挂到主控上，完整流程见 [examples/multi_agent_approval](examples/multi_agent_approval/main.go)。
 
+挂起的运行默认只在内存中，要在进程重启后继续，请配置[持久化存储](#持久化存储)。
+
 ### 持久化存储
 
-运行、审批、会话与事件默认保存在进程内存，重启即丢失。需要人工审批或多副本部署时，使用 `contrib/sqlstore`（PostgreSQL / SQLite）：
+运行、审批、会话与事件默认保存在进程内存，重启即丢失。以下情况请换成 `contrib/sqlstore`（PostgreSQL / SQLite）：
+
+- 有人工审批：审批可能要等几小时，期间服务会发版或重启；
+- 多副本部署：请求、审批与恢复可能落在不同副本上；
+- 需要断线续读，或保留会话历史。
+
+> `contrib/sqlstore` 依赖根模块 v0.9.1 之后的功能，随下一版本发布后才能通过 `go get` 使用。SQLite 已通过全部契约测试与重启恢复测试；PostgreSQL 的测试已编写，但尚未在真实实例上运行，使用前请先执行 `make contrib-integration`。
+
+**1. 建表。** 框架不会自动建表。导出建表语句，纳入自己的迁移工具：
 
 ```go
-db, _ := sql.Open("pgx", dsn) // 驱动由调用方注册
-store, _ := sqlstore.New(db, sqlstore.Config{Dialect: sqlstore.Postgres})
-ag, _ := agentkit.New("support",
-	agentkit.WithStores(store.Stores),                 // 子 Agent 自动沿用主控的存储
-	agentkit.WithDeltaMerging(100*time.Millisecond),   // 可选：合并流式增量，减少写入
-)
-
-// 建表语句（带版本号）不会自动执行，请纳入自己的迁移
-migrations, _ := sqlstore.Migrations(sqlstore.Postgres, "") // 第二个参数为表名前缀，默认 agentkit_
-for _, m := range migrations {
-	fmt.Printf("-- v%d %s\n%s", m.Version, m.Name, m.SQL())
+migrations, err := sqlstore.Migrations(sqlstore.Postgres, "") // 第二个参数是表名前缀，默认 agentkit_
+if err != nil {
+	return err
 }
-
-// 定期清理 7 天前结束的运行的增量事件；其他事件与完整回复保留
-_, _ = store.PruneDeltas(ctx, time.Now().AddDate(0, 0, -7))
+for _, m := range migrations { // 按版本升序；已发布的版本不会再修改，升级后只需执行新增的版本
+	name := fmt.Sprintf("%04d_agentkit_%s.sql", m.Version, m.Name)
+	if err := os.WriteFile(filepath.Join(dir, name), []byte(m.SQL()), 0o644); err != nil {
+		return err
+	}
+}
 ```
 
-- 挂起状态保存失败时会短暂重试；仍失败则运行以 `run_failed` 结束，不会报告等待审批。
-- 数据库连接、迁移、清理周期与备份由调用方负责。表中的 `data` 列是框架内部格式，业务数据请另建表。
-- 等待新事件时，同一个 `Store` 的写入立即唤醒，其他进程的写入按 `PollInterval`（默认 500ms）轮询发现。
-- `WithDeltaMerging` 默认关闭。开启后流式输出最多延迟一个窗口；`Observer` 仍实时收到每个增量，但增量的 `Seq` 为 0。
-- SQLite 建议在 DSN 中开启 WAL 并设置等待时长，如 `file:agentkit.db?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)`（`modernc.org/sqlite`，无需 cgo）。
-- 自行实现存储时，用 `agenttest` 的 `RunRepositoryContract`、`ApprovalRepositoryContract`、`SessionRepositoryContract`、`EventSinkContract` 校验。
+| 表（默认前缀 `agentkit_`） | 内容 |
+| :--- | :--- |
+| `runs` | 运行状态，挂起时含恢复所需的完整快照 |
+| `approvals` | 审批单与执行结果 |
+| `sessions` / `session_turns` | 会话头 / 每轮一行，只追加 |
+| `event_streams` / `events` | 每个运行的事件序号 / 事件内容 |
+
+`data` 列是框架内部格式，可能随版本变化；业务数据（用量账单、审批人分配等）请另建表，用 `run_id`、`session_id` 或审批单 ID 关联。
+
+**2. 接入。** 连接与驱动由调用方管理：
+
+```go
+import _ "github.com/jackc/pgx/v5/stdlib" // SQLite 可用 modernc.org/sqlite，无需 cgo
+
+db, err := sql.Open("pgx", dsn)
+if err != nil {
+	return err
+}
+store, err := sqlstore.New(db, sqlstore.Config{Dialect: sqlstore.Postgres})
+if err != nil {
+	return err
+}
+ag, err := agentkit.New("support",
+	agentkit.WithLLM(llm),
+	agentkit.WithStores(store.Stores),               // 只需设在主控上，子 Agent 自动沿用
+	agentkit.WithDeltaMerging(100*time.Millisecond), // 可选，见下表
+)
+```
+
+| 配置 | 默认值 | 说明 |
+| :--- | :--- | :--- |
+| `Config.Dialect` | 必填 | `sqlstore.Postgres` 或 `sqlstore.SQLite` |
+| `Config.TablePrefix` | `agentkit_` | 须与建表时一致；PostgreSQL 可带 schema，如 `agent.kit_` |
+| `Config.PollInterval` | 500ms | 发现其他进程写入的新事件的间隔；同一个 `Store` 的写入立即唤醒订阅者 |
+| `agentkit.WithDeltaMerging` | 关闭 | 合并窗口内连续的流式增量再写入，减少写库次数。订阅者最多延迟一个窗口；`Observer` 仍实时收到每个增量，但其 `Seq` 为 0 |
+
+SQLite 建议开启 WAL 并设置写锁等待时长：`file:agentkit.db?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)`。
+
+**3. 跨进程恢复审批。** 发起、审批与恢复可以在不同进程中进行，只要连接同一个数据库，并用相同的名称、工具与子 Agent 创建 `Agent`：
+
+```go
+// 进程 A：运行挂起。把 RunID 与 ApprovalIDs 交给审批系统，之后进程可以退出
+res, err := ag.Run(ctx, agentkit.RunRequest{SessionID: sid, Input: query, Principal: user})
+if err == nil && res.Status == agentkit.RunWaiting {
+	notifyApprovers(res.RunID, res.ApprovalIDs)
+}
+```
+
+```go
+// 进程 B：决策后恢复，工具以发起人身份执行
+if _, err := ag.Decide(ctx, approvalID, agentkit.Decision{Approve: true, Approver: "boss"}); err != nil {
+	return err
+}
+res, err := ag.ResumeRun(ctx, runID)
+switch {
+case errors.Is(err, agentkit.ErrApprovalsPending): // 还有审批未决策
+case errors.Is(err, agentkit.ErrResumeConflict), errors.Is(err, agentkit.ErrRunNotWaiting): // 已被其他进程恢复，或已结束
+}
+```
+
+多个进程同时恢复同一运行时，只有一个会成功。
+
+**4. 定期清理。** 流式增量占事件的绝大部分，运行结束后通常不再需要：
+
+```go
+deleted, err := store.PruneDeltas(ctx, time.Now().AddDate(0, 0, -7)) // 7 天前结束的运行
+```
+
+其他事件与完整回复都保留；清理后事件序号会有间隔，不影响续读。分小批删除，可随时取消、多进程同时执行。其余数据的保留期限与备份由调用方决定。
+
+**故障行为与限制**
+
+- 保存运行状态失败时会在约 1 秒内重试 3 次。挂起状态仍存不下来时，运行以 `run_failed` 结束，不会报告等待审批；此前创建的审批单仍为待审批，但运行无法再恢复，展示审批列表时请同时检查运行状态。
+- 运行已完成而状态存不下来时，调用方照常收到完整回复，但库中状态会停留在执行中。
+- 进程在执行中途崩溃的运行不会自动恢复，状态停留在执行中，`PruneDeltas` 也不会清理它。只有挂起等待审批的运行可以恢复。
+- `Cancel` 能取消任意进程上挂起的运行；执行中的运行只能由正在执行它的进程取消，否则返回错误（`app/engine` 包的 `ErrRunNotLocal`）。
+
+**自行实现存储**（如 MySQL、Redis）：实现 `agentkit.Stores` 中的四个接口，并用 `agenttest` 的契约测试校验。`Peer` 传入连接同一份数据的第二个实例，用于模拟另一个进程：
+
+```go
+func TestMyStore(t *testing.T) {
+	a, b := open(t), open(t)
+	t.Run("Runs", agenttest.RunRepositoryContract{Repo: a.Runs, Peer: b.Runs}.Run)
+	t.Run("Approvals", agenttest.ApprovalRepositoryContract{Repo: a.Approvals, Peer: b.Approvals}.Run)
+	t.Run("Sessions", agenttest.SessionRepositoryContract{Repo: a.Sessions, Peer: b.Sessions}.Run)
+	t.Run("Events", agenttest.EventSinkContract{Sink: a.Events, Peer: b.Events}.Run)
+}
+```
 
 ### Skill 与上下文管理
 
@@ -214,8 +301,6 @@ aligned := speech.AlignSpeakers(sess.Transcript(), segs)
 
 会话层保证输出**不丢、不重、时间轴单调连续**：按帧序号去重，断线后撤回未完结的 partial 并从最后一个 final 之后续传，单连接接近厂商时长上限时先收尾再续接，帧序号有空洞时补静音。
 
-运行实体默认保存在进程内存（各业务包内的 `Memory*` 实现）。多副本部署时，用 `WithStores` 换成共享存储，主从 Agent 树要使用同一组存储。
-
 ## 目录结构
 
 | 目录 | 说明 |
@@ -242,7 +327,7 @@ aligned := speech.AlignSpeakers(sess.Transcript(), segs)
 
 | 模块 | 说明 | 第三方依赖 |
 | :--- | :--- | :--- |
-| `contrib/sqlstore` | PostgreSQL / SQLite 持久化存储：运行、审批、会话与事件流的完整 `Stores`，乐观锁与恢复抢占、连续事件序号、跨进程续读、带版本号的建表语句、增量事件清理 | 无（驱动由调用方注册；测试用 `modernc.org/sqlite` 与 `pgx`） |
+| `contrib/sqlstore` | PostgreSQL / SQLite 持久化存储：运行、审批、会话与事件流的完整 `Stores`，乐观锁与恢复抢占、连续事件序号、跨进程续读、带版本号的建表语句、增量事件清理，用法见[持久化存储](#持久化存储) | 无（驱动由调用方注册；测试用 `modernc.org/sqlite` 与 `pgx`） |
 | `contrib/pgvector` | PostgreSQL + pgvector 向量存储：`CreateSchema`（表、jsonb GIN 与 HNSW 余弦索引）、批量 upsert、元数据过滤、`EfSearch` / `IterativeScan` 应对过滤后结果不足 | 无（驱动由调用方注册；集成测试用 `pgx`） |
 | `contrib/qdrant` | Qdrant 向量存储（REST，Query API，1.10+）：`EnsureCollection`、`CreateMetadataIndex`、确定性 UUID 点 ID、payload 过滤 | 无 |
 | `contrib/sqltool` | 只读多方言 SQL 工具（MySQL / PostgreSQL / SQLite）：只读事务、`BasicGuard` 词法守卫（按所有方言的字符串解释分别检查）、强制 `LIMIT`、超时、单元格截断、`OnTx` 租户钩子、大结果集 `Exporter` | 无（驱动由调用方注册；测试用 `modernc.org/sqlite`） |
@@ -267,7 +352,7 @@ contrib 模块依赖已发布的根模块版本；用到未发布功能的模块
 | M4 生态与质量 | 已完成：`contrib/speech/openai`（与 `qwen` 共用 `TranscriberContract` 契约测试集）、`contrib/sqltool`、`contrib/otel`、`contrib/mcp`、`contrib/sandbox`、`contrib/eval`，`agenttest` 录制回放；待办：发布 `v1.0.0` |
 | RAG 知识检索 | 已完成（设计文档外新增）：`core/knowledge`、`Embedder` 端口与 OpenAI 兼容实现、`app/rag`、`knowledge_search` 工具与自动检索、按发起人过滤、引用事件与审计、压缩折叠；`contrib/pgvector`、`contrib/qdrant`（与内存实现共用 `VectorStoreContract`） |
 | 多厂商模型 | 已完成（设计文档外新增）：`adapter/anthropic`、`adapter/gemini`（含向量化）、统一错误 `ProviderError`、`LLMContract` 契约测试集；真实接口验证见 `make integration` |
-| 持久化存储 | 已完成（设计文档外新增）：`contrib/sqlstore`、增量事件合并 `WithDeltaMerging`、四个仓储的契约测试集 |
+| 持久化存储 | 已完成（设计文档外新增）：`contrib/sqlstore`、增量事件合并 `WithDeltaMerging`、四个仓储的契约测试集；待办：在真实 PostgreSQL 上验证 |
 | M5 实时语音对话 | 待开发 |
 
 ## 开发
