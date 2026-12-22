@@ -120,6 +120,8 @@ type Request struct {
 	ResponseFormat *port.ResponseFormat
 	// Budget 为调用树共享预算；为空时按 Config.Budget 新建。子 Agent 传入父预算。
 	Budget *run.CallBudget
+	// Refs 为调用树共享引用表；为空时按 Checkpoint 恢复或新建。子 Agent 传入父运行的引用表。
+	Refs *run.RefTable
 	// Approvals 保存风控要求的审批单；为空时需审批的调用直接报错。
 	Approvals approval.Repository
 	// OnPending 在某一步新产生 Sync 待审项后被调用（在执行协程内，不并发）。
@@ -252,9 +254,9 @@ func (r *Runner) Stream(ctx context.Context, req Request) iter.Seq2[run.Event, e
 		out := r.Execute(ctx, req, func(ev run.Event) { send(ev, nil) })
 		switch out.Status {
 		case run.StatusCompleted:
-			send(run.Event{Type: run.EventRunCompleted, Step: out.Checkpoint.Step, Message: &out.Message, Usage: &out.Usage}, nil)
+			send(run.Event{Type: run.EventRunCompleted, Step: out.Checkpoint.Step, Message: &out.Message, Usage: &out.Usage, References: out.Checkpoint.References}, nil)
 		case run.StatusWaiting:
-			send(run.Event{Type: run.EventRunWaiting, Step: out.Checkpoint.Step, Message: &out.Message, Usage: &out.Usage}, nil)
+			send(run.Event{Type: run.EventRunWaiting, Step: out.Checkpoint.Step, Message: &out.Message, Usage: &out.Usage, References: out.Checkpoint.References}, nil)
 		default:
 			send(run.Event{Type: run.EventRunFailed, Error: out.Err.Error()}, out.Err)
 		}
@@ -273,10 +275,29 @@ func (r *Runner) Execute(ctx context.Context, req Request, emit func(run.Event))
 	if req.Budget == nil {
 		req.Budget = run.NewCallBudget(r.cfg.Budget)
 	}
+	if req.Refs == nil {
+		req.Refs = RestoreRefs(nil, req.Checkpoint)
+	}
 	// 覆盖 ctx 中可能已有的其他身份（如恢复请求带来的审批人），检索、模型、Skill 等环节都据此取得发起人。
 	ctx = run.WithPrincipal(ctx, req.Principal)
 	l := &loop{r: r, req: req, emit: emit, errCount: map[string]int{}}
 	return l.run(ctx)
+}
+
+// RestoreRefs 按检查点恢复引用表；shared 非空时（子 Agent）沿用父运行的引用表。
+// 旧检查点没有引用表：跳过本轮消息中已交给模型的编号，避免新旧编号重复。
+func RestoreRefs(shared *run.RefTable, cp *run.Checkpoint) *run.RefTable {
+	if cp == nil {
+		cp = &run.Checkpoint{}
+	}
+	t := shared
+	if t == nil {
+		t = run.NewRefTable(cp.References)
+	}
+	if len(cp.References) == 0 && cp.TurnStart <= len(cp.Messages) {
+		t.Reserve(contextmgr.LastCitation(cp.Messages[cp.TurnStart:]))
+	}
+	return t
 }
 
 type loop struct {
@@ -433,6 +454,7 @@ func (l *loop) lockSkills(ctx context.Context) error {
 }
 
 // retrieve 执行一次检索并生成事件（检索失败不终止运行，错误写入事件）。
+// 事件中的片段由 cite 填写。
 func (l *loop) retrieve(ctx context.Context, mode, query string, topK int) ([]knowledge.Chunk, run.Event) {
 	k := l.r.cfg.Knowledge
 	q := knowledge.Query{Text: query, TopK: topK, MinScore: k.MinScore}
@@ -445,10 +467,18 @@ func (l *loop) retrieve(ctx context.Context, mode, query string, topK int) ([]kn
 		info.Error = err.Error()
 		chunks = nil
 	}
-	for i, c := range chunks {
-		info.Chunks = append(info.Chunks, run.RetrievedRef{Index: i + 1, ID: c.ID, DocID: c.DocID, Title: c.Title, Source: c.Source, Score: c.Score})
-	}
 	return chunks, run.Event{Type: run.EventKnowledgeRetrieved, Step: l.step, Retrieval: info}
+}
+
+// cite 为片段分配编号并写入检索事件，返回使用相同编号、标注为外部数据的资料块。
+func (l *loop) cite(chunks []knowledge.Chunk, info *run.Retrieval) string {
+	refs := make([]run.RetrievedRef, len(chunks))
+	for i, c := range chunks {
+		refs[i] = run.RetrievedRef{ID: c.ID, DocID: c.DocID, Title: c.Title, Source: c.Source, Score: c.Score, Metadata: maps.Clone(c.Metadata)}
+	}
+	l.req.Refs.Assign(refs)
+	info.Chunks = refs
+	return wrapUntrusted(rag.RenderRefs(chunks, refs, l.r.cfg.Knowledge.MaxChunkChars))
 }
 
 // autoRetrieve 用本轮用户输入检索，把资料放进本轮第一条用户消息（位于运行时信息之后、用户输入之前）。
@@ -463,12 +493,13 @@ func (l *loop) autoRetrieve(ctx context.Context) {
 		return
 	}
 	chunks, ev := l.retrieve(ctx, string(RetrieveAuto), query, k.TopK)
-	l.emit(ev)
 	if len(chunks) == 0 {
+		l.emit(ev)
 		return
 	}
+	text := contextmgr.RetrievedContext(l.cite(chunks, ev.Retrieval))
+	l.emit(ev)
 	l.markUntrusted(contextmgr.KnowledgeToolName)
-	text := contextmgr.RetrievedContext(wrapUntrusted(rag.Render(chunks, k.MaxChunkChars)))
 	m.Parts = append([]conversation.ContentPart{conversation.TextPart(text)}, m.Parts...)
 }
 
@@ -559,6 +590,7 @@ func (l *loop) checkpoint(awaiting []string) *run.Checkpoint {
 		CursorBase:       l.cursorBase,
 		CompactedTurns:   l.compacted,
 		DroppedTurns:     l.dropped,
+		References:       l.req.Refs.Refs(),
 	}
 }
 
@@ -655,6 +687,10 @@ type callResult struct {
 	pending *run.PendingCall
 	wait    *waitRequest
 	events  []run.Event
+
+	// chunks 是待编号的检索片段，retrieval 是对应事件的详情。
+	chunks    []knowledge.Chunk
+	retrieval *run.Retrieval
 }
 
 // execTools 并发执行工具，按调用顺序返回结果。返回前等待全部协程退出。
@@ -679,6 +715,12 @@ func (l *loop) execTools(ctx context.Context, calls []conversation.ToolCall) []c
 		}()
 	}
 	wg.Wait()
+	// 检索并行执行，编号在全部结束后按调用顺序分配：与完成先后无关，便于录制回放。
+	for i := range results {
+		if cr := &results[i]; len(cr.chunks) > 0 {
+			cr.result.Content = contextmgr.KnowledgeResult(l.cite(cr.chunks, cr.retrieval))
+		}
+	}
 	return results
 }
 
@@ -906,7 +948,8 @@ func (r *Runner) knowledgeSpec() capability.ToolSpec {
 	}
 }
 
-// knowledgeSearch 执行模型发起的检索，结果作为不可信数据返回。
+// knowledgeSearch 执行模型发起的检索，结果作为不可信数据返回；
+// 命中的片段由 execTools 统一编号后写入结果。
 func (l *loop) knowledgeSearch(ctx context.Context, call conversation.ToolCall) (callResult, bool) {
 	var in struct {
 		Query string `json:"query"`
@@ -929,7 +972,8 @@ func (l *loop) knowledgeSearch(ctx context.Context, call conversation.ToolCall) 
 	content := "知识库中没有找到相关资料。"
 	if len(chunks) > 0 {
 		l.markUntrusted(call.Name)
-		content = wrapUntrusted(rag.Render(chunks, k.MaxChunkChars))
+		content = ""
+		cr.chunks, cr.retrieval = chunks, ev.Retrieval
 	}
 	cr.result = run.ToolResult{ToolCallID: call.ID, Name: call.Name, Content: content, Untrusted: len(chunks) > 0}
 	return cr, false

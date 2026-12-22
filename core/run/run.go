@@ -128,6 +128,8 @@ type Checkpoint struct {
 	CompactedTurns int `json:"compacted_turns,omitempty"`
 	// DroppedTurns 是本次运行裁剪掉、但不推进会话游标的轮次数。
 	DroppedTurns int `json:"dropped_turns,omitempty"`
+	// References 是调用树的引用表，恢复后编号据此继续累加。
+	References []RetrievedRef `json:"references,omitempty"`
 }
 
 // SkillRef 是锁定的 Skill 目录项。

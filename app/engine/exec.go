@@ -34,6 +34,7 @@ type execution struct {
 	run       *run.Run
 	principal run.Principal
 	budget    *run.CallBudget
+	refs      *run.RefTable
 	chain     []string // 父链路上的 Agent（不含本 Agent）
 	proj      *projection.Projector
 	forward   *projection.Projector // 子运行：把审批事件转发到根运行事件流
@@ -51,6 +52,7 @@ type parentInfo struct {
 	principal run.Principal
 	blob      []byte
 	budget    *run.CallBudget
+	refs      *run.RefTable
 	hook      BeforeResumeFunc
 }
 
@@ -132,6 +134,7 @@ func (e *Engine) prepareStart(ctx context.Context, req StartRequest) (*execution
 	x := &execution{
 		e: e, stores: stores, run: r, principal: req.Principal,
 		budget:  run.NewCallBudget(e.cfg.Runner.Config().Budget),
+		refs:    run.NewRefTable(nil),
 		proj:    e.projector(stores, id, req.Principal),
 		release: release,
 		hook:    e.cfg.BeforeResume,
@@ -308,6 +311,7 @@ func (x *execution) execute(ctx context.Context, rreq runner.Request) runner.Out
 	rreq.RunID, rreq.RootRunID = x.run.ID, x.run.RootID
 	rreq.Chain = x.chain
 	rreq.Budget = x.budget
+	rreq.Refs = x.refs
 	rreq.Approvals = x.stores.Approvals
 	rreq.Principal = x.principal
 	rreq.OnPending = func(ctx context.Context) {
@@ -326,7 +330,7 @@ func (x *execution) asParent() *parentInfo {
 	return &parentInfo{
 		stores: x.stores, runID: x.run.ID, rootID: x.run.RootID,
 		chain:     append(slices.Clone(x.chain), x.e.name),
-		principal: x.principal, blob: x.run.Principal, budget: x.budget, hook: x.hook,
+		principal: x.principal, blob: x.run.Principal, budget: x.budget, refs: x.refs, hook: x.hook,
 	}
 }
 
@@ -356,12 +360,12 @@ func (x *execution) finish(ctx context.Context, out runner.Outcome) run.Event {
 			r.Checkpoint = nil
 			return r.TransitionTo(run.StatusCompleted, now)
 		})
-		return x.emit(ctx, run.Event{Type: run.EventRunCompleted, Step: out.Checkpoint.Step, Message: &out.Message, Usage: &out.Usage})
+		return x.emit(ctx, run.Event{Type: run.EventRunCompleted, Step: out.Checkpoint.Step, Message: &out.Message, Usage: &out.Usage, References: out.Checkpoint.References})
 	case run.StatusWaiting:
 		_ = updateRun(ctx, repo, x.run, func(r *run.Run) error { return r.Suspend(out.Checkpoint, now) })
 		return x.emit(ctx, run.Event{
 			Type: run.EventRunWaiting, Step: out.Checkpoint.Step, Message: &out.Message, Usage: &out.Usage,
-			ApprovalIDs: out.Checkpoint.Awaiting,
+			ApprovalIDs: out.Checkpoint.Awaiting, References: out.Checkpoint.References,
 		})
 	}
 

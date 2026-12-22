@@ -89,6 +89,9 @@ type Event struct {
 	Compaction *Compaction `json:"compaction,omitempty"`
 	// Retrieval 是 knowledge_retrieved 的检索详情。
 	Retrieval *Retrieval `json:"retrieval,omitempty"`
+	// References 是 run_completed / run_waiting 时的完整引用表：调用树（含子 Agent）到此为止
+	// 检索到的全部片段，按编号升序。模型未必都引用了，展示时按回答中的 [编号] 筛选。
+	References []RetrievedRef `json:"references,omitempty"`
 	// SchemaVersion 是事件结构版本，前端可据此兼容演进。
 	SchemaVersion int `json:"schema_version,omitempty"`
 }
@@ -116,7 +119,8 @@ type Retrieval struct {
 	Error  string         `json:"error,omitempty"`
 }
 
-// RetrievedRef 是命中片段的引用信息，Index 与交给模型的 [编号] 一致。
+// RetrievedRef 是命中片段的引用信息，Index 与交给模型的 [编号] 一致，
+// 在一次运行（含子 Agent）内唯一；同一片段再次命中时编号不变。
 type RetrievedRef struct {
 	Index  int     `json:"index"`
 	ID     string  `json:"id"`
@@ -124,6 +128,9 @@ type RetrievedRef struct {
 	Title  string  `json:"title,omitempty"`
 	Source string  `json:"source,omitempty"`
 	Score  float64 `json:"score"`
+	// Metadata 原样带出 Chunk.Metadata（页码、段落、文档版本等）。其中可能包含租户、权限组等
+	// 过滤字段，且事件流不经 Redactor 脱敏：转发给终端用户前应自行筛选。
+	Metadata map[string]string `json:"metadata,omitempty"`
 }
 
 // SchemaVersion 是当前事件结构版本。

@@ -258,6 +258,8 @@ type Result struct {
 	Usage   Usage
 	// ApprovalIDs 是挂起时恢复前必须决策的审批单。
 	ApprovalIDs []string
+	// References 是本次运行（含子 Agent）检索到的全部片段，Index 对应回答中的 [编号]。
+	References []RetrievedRef
 }
 
 // Text 返回最终回复文本。
@@ -291,7 +293,7 @@ func collect(events iter.Seq2[StreamEvent, error]) (*Result, error) {
 		default:
 			continue
 		}
-		res := &Result{RunID: ev.RunID, Status: status, ApprovalIDs: ev.ApprovalIDs}
+		res := &Result{RunID: ev.RunID, Status: status, ApprovalIDs: ev.ApprovalIDs, References: ev.References}
 		if ev.Message != nil {
 			res.Message = *ev.Message
 		}

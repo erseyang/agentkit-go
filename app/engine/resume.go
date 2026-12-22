@@ -136,6 +136,7 @@ func (e *Engine) prepareResume(ctx context.Context, stores Stores, runID string,
 	x := &execution{e: e, stores: stores, run: claimed, principal: principal, proj: proj, release: release, hook: e.cfg.BeforeResume}
 	if parent != nil {
 		x.budget = parent.budget
+		x.refs = runner.RestoreRefs(parent.refs, cp)
 		x.chain = parent.chain
 		x.forward = e.forwarder(stores, claimed.RootID)
 		if x.hook == nil {
@@ -143,6 +144,7 @@ func (e *Engine) prepareResume(ctx context.Context, stores Stores, runID string,
 		}
 	} else {
 		x.budget = run.RestoreCallBudget(e.cfg.Runner.Config().Budget, cp.BudgetUsed)
+		x.refs = runner.RestoreRefs(nil, cp)
 	}
 	return x, cp, nil
 }
