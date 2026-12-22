@@ -55,7 +55,7 @@ type (
 	VectorStore = knowledge.VectorStore
 	// Splitter 按段落 / 句子边界切分文档。
 	Splitter = knowledge.Splitter
-	// Embedder 是文本向量化端口（adapter/openai 提供 OpenAI 兼容实现）。
+	// Embedder 是文本向量化端口（adapter/openai、adapter/gemini 提供实现）。
 	Embedder  = port.Embedder
 	EmbedKind = port.EmbedKind
 	// VectorRetriever 用 Embedder + VectorStore 实现 Retriever；Indexer 负责切分、向量化与入库。
@@ -98,7 +98,11 @@ type (
 
 // 端口。
 type (
-	LLM                 = port.LLM
+	LLM = port.LLM
+	// ProviderError 是各模型适配器返回的统一错误，用 errors.As 取出；
+	// ErrorKind 是其类别，可直接用于 errors.Is。
+	ProviderError       = port.ProviderError
+	ErrorKind           = port.ErrorKind
 	PolicyEngine        = port.PolicyEngine
 	Observer            = port.Observer
 	Verdict             = port.Verdict
@@ -122,6 +126,16 @@ const (
 	ActionRead        = capability.ActionRead
 	ActionWrite       = capability.ActionWrite
 	ActionDestructive = capability.ActionDestructive
+
+	ErrorAuth          = port.ErrorAuth
+	ErrorRateLimited   = port.ErrorRateLimited
+	ErrorBadRequest    = port.ErrorBadRequest
+	ErrorNotFound      = port.ErrorNotFound
+	ErrorContextLength = port.ErrorContextLength
+	ErrorServer        = port.ErrorServer
+	ErrorTimeout       = port.ErrorTimeout
+	ErrorNetwork       = port.ErrorNetwork
+	ErrorCanceled      = port.ErrorCanceled
 
 	VerdictAllow           = port.VerdictAllow
 	VerdictDeny            = port.VerdictDeny

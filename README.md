@@ -70,6 +70,38 @@ ag, err := agentkit.New("support",
 - **三级压缩**（只动历史轮次，本轮不动）：一级折叠老轮次中超过 2KB 的工具输出与已读 Skill 正文；二级用轻量模型把早期轮次并入固定槽位的结构化摘要，摘要与游标写回会话；三级按整轮裁剪，只在本次运行生效，事件 `Level=3` 供告警。
 - 单次工具输出默认上限 32KB，超出时保留头尾。
 
+### 模型厂商与错误处理
+
+| 适配器 | 接口 | 向量化 |
+| :--- | :--- | :--- |
+| `adapter/openai` | OpenAI 兼容 `/chat/completions`（含百炼兼容模式、DeepSeek、Ollama） | `/embeddings` |
+| `adapter/anthropic` | Anthropic Messages API | 无 |
+| `adapter/gemini` | Gemini `streamGenerateContent` | `batchEmbedContents`，区分文档与查询 |
+
+```go
+llm := anthropic.New(anthropic.Config{APIKey: key, Model: "claude-opus-5-6",
+	Thinking:            &anthropic.Thinking{Type: "adaptive", Display: "summarized"}, // 返回思考摘要
+	DropInvalidThinking: true, // 长会话会触发上下文压缩时建议开启，见字段注释
+})
+
+var pe *agentkit.ProviderError
+if errors.As(err, &pe) {
+	switch {
+	case !pe.Partial: // 一个增量都没产生：可以直接换渠道重试
+	case pe.Partial: // 已输出部分内容：重试前需丢弃已展示的部分
+	}
+	log.Println(pe.Provider, pe.Kind, pe.StatusCode, pe.Retryable, pe.RetryAfter)
+}
+if errors.Is(err, agentkit.ErrorRateLimited) { /* 各厂商通用 */ }
+```
+
+- `ProviderError` 可从 `RunStream` / `Run` 与适配器的返回值中取出；`Start` + `Subscribe` 的事件只持久化错误文本，不含这些字段。
+- 思考签名等厂商要求回传的内容保存在 `Message.ProviderMeta`（键名如 `anthropic.thinking`、`gemini.parts`），随会话持久化。同一会话可以切换厂商，其他厂商的内容会被忽略。
+- `anthropic` 默认使用 API 版本 `2026-10-21`，该版本不接受 `temperature`，`ChatRequest.Temperature` 会被忽略。
+- 输出在工具调用途中被长度上限截断时返回错误，不执行可能不完整的调用。
+
+新增其他厂商或接口时，在 `adapter/` 下新建包：请求发送、SSE 读取与错误归类复用 `adapter/internal/llmhttp`，只需编写请求构造、事件解析与错误体解析；再用 `agenttest.LLMContract` 跑通共用用例，用 `agenttest.LLMLiveContract` 做真实接口测试。
+
 ### 知识检索（RAG）
 
 ```go
@@ -137,11 +169,11 @@ aligned := speech.AlignSpeakers(sess.Transcript(), segs)
 | `core/capability/` | 工具定义；`Skill`、`SKILL.md` 解析、`SkillProvider` 及 `FSSkillProvider`（embed.FS）/ `MemorySkillProvider`（热更新） |
 | `core/speech/` | 语音转写领域模型与说话人对齐 |
 | `core/knowledge/` | 知识上下文：`Document`、`Chunk`、`Query`、`Splitter`；`Retriever` / `VectorStore` 接口及 `MemoryVectorStore` |
-| `port/` | 外部能力端口：`LLM`、`Embedder`、`Transcriber`、`PolicyEngine`、`Observer`、`AuditLogger`、`Redactor`、`PrincipalCodec` 等 |
+| `port/` | 外部能力端口：`LLM`、统一错误 `ProviderError`、`Embedder`、`Transcriber`、`PolicyEngine`、`Observer`、`AuditLogger`、`Redactor`、`PrincipalCodec` 等 |
 | `app/` | 应用用例：`transcribe`（流式转写会话：去重、断线续传、自动续接、时间轴换算；`Input` 重采样分帧）、`runner`（ReAct 循环、审批单创建、`wait_for_approvals`）、`engine`（运行生命周期、续读、审批恢复、子 Agent、会话）、`contextmgr`（前缀组装、Token 估算、三级压缩）、`rag`（`VectorRetriever`、`Indexer`、检索结果渲染）、`projection`（事件 → 事件流 / 审计 / 观测） |
-| `adapter/` | 零依赖适配器：`openai`（OpenAI 兼容流式对话与 `/embeddings` 向量化，含百炼兼容模式、Ollama）、`slogobs` |
+| `adapter/` | 零依赖适配器：`openai`（OpenAI 兼容流式对话与 `/embeddings` 向量化，含百炼兼容模式、Ollama）、`anthropic`（Messages API）、`gemini`（流式对话与向量化）、`slogobs`；`internal/llmhttp` 是适配器共用的 HTTP / SSE 与错误归类 |
 | `internal/` | `schema`（反射推导 JSON Schema）、`clone`（内存实现共用的深拷贝）、`audio`（PCM16 声道混合、多相 sinc 流式重采样、定长分帧） |
-| `agenttest/` | 测试替身：`MockScriptedLLM`、`FakeTranscriber`（可注入断线与单连接时长上限）、`TranscriberContract`（各转写适配器共用的契约测试集）、`LoadWAVFrames`、`HashEmbedder`（离线确定性向量化）、`VectorStoreContract`（向量存储契约测试集）；`Recorder`（录制真实模型交互，支持采样与脱敏）与 `ReplayLLM`（按录制回放，`Strict` 校验请求一致） |
+| `agenttest/` | 测试替身：`MockScriptedLLM`、`LLMContract`（各模型适配器共用的契约测试集，自带模拟服务端）与 `LLMLiveContract`（真实接口）、`FakeTranscriber`（可注入断线与单连接时长上限）、`TranscriberContract`（各转写适配器共用的契约测试集）、`LoadWAVFrames`、`HashEmbedder`（离线确定性向量化）、`VectorStoreContract`（向量存储契约测试集）；`Recorder`（录制真实模型交互，支持采样与脱敏）与 `ReplayLLM`（按录制回放，`Strict` 校验请求一致） |
 | `contrib/` | 独立子模块（各自的 `go.mod`，按需引入第三方依赖），见下文 |
 | `examples/` | 示例程序 |
 | `scripts/check_deps.sh` | CI 门禁：零依赖 + 分层依赖方向 |
@@ -175,6 +207,7 @@ contrib 模块在开发期通过 `replace` 指向本仓库根模块；`make ci` 
 | M3 上下文与 Skill | 已完成：动静分离组装（`<runtime_context>`）、回差水位与三级压缩（折叠 / 摘要游标 / 整轮裁剪）、版本化 `SKILL.md`（`embed.FS` 与热更新 Provider、运行内版本锁定）与 `load_skill` |
 | M4 生态与质量 | 已完成：`contrib/speech/openai`（与 `qwen` 共用 `TranscriberContract` 契约测试集）、`contrib/sqltool`、`contrib/otel`、`contrib/mcp`、`contrib/sandbox`、`contrib/eval`，`agenttest` 录制回放；待办：发布 `v1.0.0` |
 | RAG 知识检索 | 已完成（设计文档外新增）：`core/knowledge`、`Embedder` 端口与 OpenAI 兼容实现、`app/rag`、`knowledge_search` 工具与自动检索、按发起人过滤、引用事件与审计、压缩折叠；`contrib/pgvector`、`contrib/qdrant`（与内存实现共用 `VectorStoreContract`） |
+| 多厂商模型 | 已完成（设计文档外新增）：`adapter/anthropic`、`adapter/gemini`（含向量化）、统一错误 `ProviderError`、`LLMContract` 契约测试集；真实接口验证见 `make integration` |
 | M5 实时语音对话 | 待开发 |
 
 ## 开发

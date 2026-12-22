@@ -74,7 +74,7 @@ func (c *Client) buildRequest(req port.ChatRequest) ([]byte, error) {
 		model = c.cfg.Model
 	}
 	if model == "" {
-		return nil, fmt.Errorf("openai: model is required")
+		return nil, fmt.Errorf("model is required")
 	}
 	w := wireRequest{
 		Model:       model,
@@ -166,7 +166,7 @@ func toWireContent(m conversation.Message) (any, error) {
 			url := p.URL
 			if url == "" {
 				if len(p.Data) == 0 {
-					return nil, fmt.Errorf("openai: image part has neither URL nor Data")
+					return nil, fmt.Errorf("image part has neither URL nor Data")
 				}
 				mime := p.MIMEType
 				if mime == "" {
@@ -177,7 +177,7 @@ func toWireContent(m conversation.Message) (any, error) {
 			parts = append(parts, wirePart{Type: "image_url", ImageURL: &wireImageURL{URL: url}})
 		case conversation.PartAudio:
 			if len(p.Data) == 0 {
-				return nil, fmt.Errorf("openai: audio part requires inline Data")
+				return nil, fmt.Errorf("audio part requires inline Data")
 			}
 			format := strings.TrimPrefix(p.MIMEType, "audio/")
 			if format == "" {
@@ -187,7 +187,7 @@ func toWireContent(m conversation.Message) (any, error) {
 				Data: base64.StdEncoding.EncodeToString(p.Data), Format: format,
 			}})
 		default:
-			return nil, fmt.Errorf("openai: unsupported content part type %q", p.Type)
+			return nil, fmt.Errorf("unsupported content part type %q", p.Type)
 		}
 	}
 	return parts, nil

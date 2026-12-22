@@ -1,16 +1,15 @@
 package openai
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"strings"
 	"time"
 
+	"go.qbxhub.com/agentkit-go/adapter/internal/llmhttp"
 	"go.qbxhub.com/agentkit-go/port"
 )
 
@@ -72,45 +71,23 @@ func (e *Embedder) embed(ctx context.Context, texts []string) ([][]float32, erro
 		body["dimensions"] = e.cfg.Dimensions
 	}
 	raw, _ := json.Marshal(body)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, e.cfg.BaseURL+"/embeddings", bytes.NewReader(raw))
-	if err != nil {
-		return nil, fmt.Errorf("openai: %w", err)
-	}
-	req.Header.Set("Content-Type", "application/json")
-	if e.cfg.APIKey != "" {
-		req.Header.Set("Authorization", "Bearer "+e.cfg.APIKey)
-	}
-	for k, v := range e.cfg.Headers {
-		req.Header.Set(k, v)
-	}
-	resp, err := e.cfg.HTTPClient.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("openai: %w", err)
-	}
-	defer resp.Body.Close()
-	b, err := io.ReadAll(io.LimitReader(resp.Body, 64<<20))
-	if err != nil {
-		return nil, fmt.Errorf("openai: read response: %w", err)
-	}
-	if resp.StatusCode/100 != 2 {
-		return nil, newAPIError(resp.StatusCode, b)
-	}
 	var out struct {
 		Data []struct {
 			Index     int       `json:"index"`
 			Embedding []float32 `json:"embedding"`
 		} `json:"data"`
 	}
-	if err := json.Unmarshal(b, &out); err != nil {
-		return nil, fmt.Errorf("openai: decode embeddings: %w", err)
+	ep := llmhttp.Endpoint{Provider: provider, Client: e.cfg.HTTPClient, ParseError: newAPIError}
+	if err := ep.PostJSON(ctx, e.cfg.BaseURL+"/embeddings", raw, &out, authHeader(e.cfg.APIKey), e.cfg.Headers); err != nil {
+		return nil, err
 	}
 	if len(out.Data) != len(texts) {
-		return nil, fmt.Errorf("openai: got %d embeddings for %d inputs", len(out.Data), len(texts))
+		return nil, llmhttp.Malformed(provider, fmt.Errorf("got %d embeddings for %d inputs", len(out.Data), len(texts)))
 	}
 	vecs := make([][]float32, len(texts))
 	for _, d := range out.Data {
 		if d.Index < 0 || d.Index >= len(vecs) || vecs[d.Index] != nil {
-			return nil, fmt.Errorf("openai: invalid embedding index %d", d.Index)
+			return nil, llmhttp.Malformed(provider, fmt.Errorf("invalid embedding index %d", d.Index))
 		}
 		vecs[d.Index] = d.Embedding
 	}
