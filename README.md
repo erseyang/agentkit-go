@@ -45,6 +45,35 @@ err = ag.Resume(ctx, runID) // Sync 审批全部决策后恢复，事件续写�
 
 子 Agent 用 `agentkit.AsSubAgentTool(child, "描述")` 挂到主控上，完整流程见 [examples/multi_agent_approval](examples/multi_agent_approval/main.go)。
 
+### 持久化存储
+
+运行、审批、会话与事件默认保存在进程内存，重启即丢失。需要人工审批或多副本部署时，使用 `contrib/sqlstore`（PostgreSQL / SQLite）：
+
+```go
+db, _ := sql.Open("pgx", dsn) // 驱动由调用方注册
+store, _ := sqlstore.New(db, sqlstore.Config{Dialect: sqlstore.Postgres})
+ag, _ := agentkit.New("support",
+	agentkit.WithStores(store.Stores),                 // 子 Agent 自动沿用主控的存储
+	agentkit.WithDeltaMerging(100*time.Millisecond),   // 可选：合并流式增量，减少写入
+)
+
+// 建表语句（带版本号）不会自动执行，请纳入自己的迁移
+migrations, _ := sqlstore.Migrations(sqlstore.Postgres, "") // 第二个参数为表名前缀，默认 agentkit_
+for _, m := range migrations {
+	fmt.Printf("-- v%d %s\n%s", m.Version, m.Name, m.SQL())
+}
+
+// 定期清理 7 天前结束的运行的增量事件；其他事件与完整回复保留
+_, _ = store.PruneDeltas(ctx, time.Now().AddDate(0, 0, -7))
+```
+
+- 挂起状态保存失败时会短暂重试；仍失败则运行以 `run_failed` 结束，不会报告等待审批。
+- 数据库连接、迁移、清理周期与备份由调用方负责。表中的 `data` 列是框架内部格式，业务数据请另建表。
+- 等待新事件时，同一个 `Store` 的写入立即唤醒，其他进程的写入按 `PollInterval`（默认 500ms）轮询发现。
+- `WithDeltaMerging` 默认关闭。开启后流式输出最多延迟一个窗口；`Observer` 仍实时收到每个增量，但增量的 `Seq` 为 0。
+- SQLite 建议在 DSN 中开启 WAL 并设置等待时长，如 `file:agentkit.db?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)`（`modernc.org/sqlite`，无需 cgo）。
+- 自行实现存储时，用 `agenttest` 的 `RunRepositoryContract`、`ApprovalRepositoryContract`、`SessionRepositoryContract`、`EventSinkContract` 校验。
+
 ### Skill 与上下文管理
 
 ```go
@@ -202,7 +231,7 @@ aligned := speech.AlignSpeakers(sess.Transcript(), segs)
 | `app/` | 应用用例：`transcribe`（流式转写会话：去重、断线续传、自动续接、时间轴换算；`Input` 重采样分帧）、`runner`（ReAct 循环、审批单创建、`wait_for_approvals`）、`engine`（运行生命周期、续读、审批恢复、子 Agent、会话）、`contextmgr`（前缀组装、Token 估算、三级压缩）、`rag`（`VectorRetriever`、`Indexer`、检索结果渲染）、`projection`（事件 → 事件流 / 审计 / 观测） |
 | `adapter/` | 零依赖适配器：`openai`（OpenAI 兼容流式对话与 `/embeddings` 向量化，含百炼兼容模式、Ollama）、`anthropic`（Messages API）、`gemini`（流式对话与向量化）、`slogobs`；`internal/llmhttp` 是适配器共用的 HTTP / SSE 与错误归类 |
 | `internal/` | `schema`（反射推导 JSON Schema）、`clone`（内存实现共用的深拷贝）、`audio`（PCM16 声道混合、多相 sinc 流式重采样、定长分帧） |
-| `agenttest/` | 测试替身：`MockScriptedLLM`、`LLMContract`（各模型适配器共用的契约测试集，自带模拟服务端）与 `LLMLiveContract`（真实接口）、`FakeTranscriber`（可注入断线与单连接时长上限）、`TranscriberContract`（各转写适配器共用的契约测试集）、`LoadWAVFrames`、`HashEmbedder`（离线确定性向量化）、`VectorStoreContract`（向量存储契约测试集）；`Recorder`（录制真实模型交互，支持采样与脱敏）与 `ReplayLLM`（按录制回放，`Strict` 校验请求一致） |
+| `agenttest/` | 测试替身：`MockScriptedLLM`、`LLMContract`（各模型适配器共用的契约测试集，自带模拟服务端）与 `LLMLiveContract`（真实接口）、四个仓储的契约测试集（`RunRepositoryContract` 等）、`FakeTranscriber`（可注入断线与单连接时长上限）、`TranscriberContract`（各转写适配器共用的契约测试集）、`LoadWAVFrames`、`HashEmbedder`（离线确定性向量化）、`VectorStoreContract`（向量存储契约测试集）；`Recorder`（录制真实模型交互，支持采样与脱敏）与 `ReplayLLM`（按录制回放，`Strict` 校验请求一致） |
 | `contrib/` | 独立子模块（各自的 `go.mod`，按需引入第三方依赖），见下文 |
 | `examples/` | 示例程序 |
 | `scripts/check_deps.sh` | CI 门禁：零依赖 + 分层依赖方向 |
@@ -213,6 +242,7 @@ aligned := speech.AlignSpeakers(sess.Transcript(), segs)
 
 | 模块 | 说明 | 第三方依赖 |
 | :--- | :--- | :--- |
+| `contrib/sqlstore` | PostgreSQL / SQLite 持久化存储：运行、审批、会话与事件流的完整 `Stores`，乐观锁与恢复抢占、连续事件序号、跨进程续读、带版本号的建表语句、增量事件清理 | 无（驱动由调用方注册；测试用 `modernc.org/sqlite` 与 `pgx`） |
 | `contrib/pgvector` | PostgreSQL + pgvector 向量存储：`CreateSchema`（表、jsonb GIN 与 HNSW 余弦索引）、批量 upsert、元数据过滤、`EfSearch` / `IterativeScan` 应对过滤后结果不足 | 无（驱动由调用方注册；集成测试用 `pgx`） |
 | `contrib/qdrant` | Qdrant 向量存储（REST，Query API，1.10+）：`EnsureCollection`、`CreateMetadataIndex`、确定性 UUID 点 ID、payload 过滤 | 无 |
 | `contrib/sqltool` | 只读多方言 SQL 工具（MySQL / PostgreSQL / SQLite）：只读事务、`BasicGuard` 词法守卫（按所有方言的字符串解释分别检查）、强制 `LIMIT`、超时、单元格截断、`OnTx` 租户钩子、大结果集 `Exporter` | 无（驱动由调用方注册；测试用 `modernc.org/sqlite`） |
@@ -223,7 +253,7 @@ aligned := speech.AlignSpeakers(sess.Transcript(), segs)
 | `contrib/speech/openai` | OpenAI 语音转写：`Realtime`（转写会话，默认 `gpt-live-transcribe`；本地停顿检测 commit 或服务端 VAD，按 commit 顺序输出 final，内部 16k→24k 重采样）、`Batch`（`gpt-4o-transcribe-diarize` + `diarized_json`，带说话人） | `github.com/coder/websocket` |
 | `contrib/eval` | 离线批量评测：JSONL 评测集、规则判定与 LLM 评审、JSON / Markdown 报告、基线回归对比、`Main` 命令行入口 | 无 |
 
-contrib 模块在开发期通过 `replace` 指向本仓库根模块；`make ci` 会逐个执行 `go mod tidy -diff`、vet 与 race 测试。
+contrib 模块依赖已发布的根模块版本；用到未发布功能的模块（目前是 `contrib/sqlstore`）暂时以 `replace` 指向本仓库，发版后改为依赖新版本；`make ci` 会逐个执行 `go mod tidy -diff`、vet 与 race 测试。
 工具、`Retriever`、`LLM`、摘要模型、`SkillProvider`、`PolicyEngine`、`Observer` 与 `BeforeResume` 内都可用 `agentkit.PrincipalFrom(ctx)` 取得发起人身份：以 `RunRequest.Principal`（恢复时为运行快照）为准，覆盖调用方 ctx 中已有的身份；审批人从 `Approval.Approver` 或 `CallInfoFrom(ctx)` 读取。`agentkit.MultiObserver` 组合多个观测器。
 
 ## 当前进度
@@ -237,6 +267,7 @@ contrib 模块在开发期通过 `replace` 指向本仓库根模块；`make ci` 
 | M4 生态与质量 | 已完成：`contrib/speech/openai`（与 `qwen` 共用 `TranscriberContract` 契约测试集）、`contrib/sqltool`、`contrib/otel`、`contrib/mcp`、`contrib/sandbox`、`contrib/eval`，`agenttest` 录制回放；待办：发布 `v1.0.0` |
 | RAG 知识检索 | 已完成（设计文档外新增）：`core/knowledge`、`Embedder` 端口与 OpenAI 兼容实现、`app/rag`、`knowledge_search` 工具与自动检索、按发起人过滤、引用事件与审计、压缩折叠；`contrib/pgvector`、`contrib/qdrant`（与内存实现共用 `VectorStoreContract`） |
 | 多厂商模型 | 已完成（设计文档外新增）：`adapter/anthropic`、`adapter/gemini`（含向量化）、统一错误 `ProviderError`、`LLMContract` 契约测试集；真实接口验证见 `make integration` |
+| 持久化存储 | 已完成（设计文档外新增）：`contrib/sqlstore`、增量事件合并 `WithDeltaMerging`、四个仓储的契约测试集 |
 | M5 实时语音对话 | 待开发 |
 
 ## 开发

@@ -129,8 +129,8 @@ func (e *Engine) prepareResume(ctx context.Context, stores Stores, runID string,
 		rel, err := a.Admit(ctx, principal)
 		if err != nil {
 			// 准入失败：退回 waiting，稍后可重试。
-			_ = updateRun(ctx, stores.Runs, claimed, func(r *run.Run) error { return r.Suspend(cp, time.Now()) })
-			return nil, nil, err
+			serr := updateRun(ctx, stores.Runs, claimed, func(r *run.Run) error { return r.Suspend(cp, time.Now()) })
+			return nil, nil, errors.Join(err, serr)
 		}
 		release = rel
 	}

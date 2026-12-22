@@ -85,6 +85,7 @@ type ToolResult struct {
 // 推送给调用方的 StreamEvent 与 Observer 观测都基于同一份领域事件，
 // 保证各方看到的数据一致。
 type Event struct {
+	// Seq 在写入事件流时分配。只有开启增量合并时，Observer 收到的增量事件为 0（尚未写入）。
 	Seq        uint64                 `json:"seq"`
 	RunID      string                 `json:"run_id"`
 	Agent      string                 `json:"agent"`

@@ -245,15 +245,40 @@ func (e *Engine) projector(stores Stores, runID string, p run.Principal) *projec
 	}
 }
 
-// updateRun 以 CAS 方式修改并保存运行，r 原地更新。
+// saveRetryDelays 是保存运行状态失败后的重试间隔。状态丢失会让运行停在错误的状态，
+// 值得为短暂的存储故障多等一会儿。
+var saveRetryDelays = []time.Duration{50 * time.Millisecond, 200 * time.Millisecond, 800 * time.Millisecond}
+
+// updateRun 以 CAS 方式修改并保存运行。只有保存成功才更新 r，失败后可以在原状态上另作处理。
+// 存储故障会重试；版本冲突与运行不存在不重试。
 func updateRun(ctx context.Context, repo run.Repository, r *run.Run, mutate func(*run.Run) error) error {
-	expected := r.Version
-	if err := mutate(r); err != nil {
+	next, expected := *r, r.Version
+	if err := mutate(&next); err != nil {
 		return err
 	}
-	if r.Version == expected {
-		r.Version++
+	if next.Version == expected {
+		next.Version++
 	}
-	r.UpdatedAt = time.Now()
-	return repo.Save(context.WithoutCancel(ctx), r, expected)
+	next.UpdatedAt = time.Now()
+	ctx = context.WithoutCancel(ctx)
+
+	err := repo.Save(ctx, &next, expected)
+	for _, d := range saveRetryDelays {
+		if err == nil || errors.Is(err, run.ErrVersionConflict) || errors.Is(err, run.ErrNotFound) {
+			break
+		}
+		time.Sleep(d)
+		err = repo.Save(ctx, &next, expected)
+		if errors.Is(err, run.ErrVersionConflict) {
+			// 前一次写入可能已生效，只是没有收到确认。
+			cur, gerr := repo.Get(ctx, r.ID)
+			if gerr == nil && cur.Version == next.Version && cur.Status == next.Status && cur.UpdatedAt.Equal(next.UpdatedAt) {
+				err = nil
+			}
+		}
+	}
+	if err == nil {
+		*r = next
+	}
+	return err
 }

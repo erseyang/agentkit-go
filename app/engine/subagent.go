@@ -132,7 +132,7 @@ func (e *Engine) newChild(ctx context.Context, parent *parentInfo) (*execution, 
 
 // toolResponse 持久化子运行结局，并转换为父运行看到的工具结果。
 func (x *execution) toolResponse(ctx context.Context, out runner.Outcome) (capability.ToolResponse, error) {
-	x.finish(ctx, out)
+	out = x.finish(ctx, out)
 	switch out.Status {
 	case run.StatusCompleted:
 		return capability.ToolResponse{Content: out.Message.Text()}, nil

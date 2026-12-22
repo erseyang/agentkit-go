@@ -48,6 +48,23 @@ type ToolCall struct {
 	Arguments json.RawMessage `json:"arguments"`
 }
 
+// MarshalJSON 保证调用总能序列化：模型可能给出空的或不合法的参数，不能因此让整条
+// 消息、事件或运行快照无法持久化。空参数写为 {}，不合法的原文包装为 {"INVALID_JSON": "..."}。
+func (c ToolCall) MarshalJSON() ([]byte, error) {
+	type plain ToolCall
+	switch {
+	case len(c.Arguments) == 0:
+		c.Arguments = json.RawMessage("{}")
+	case !json.Valid(c.Arguments):
+		raw, err := json.Marshal(map[string]string{"INVALID_JSON": string(c.Arguments)})
+		if err != nil {
+			return nil, err
+		}
+		c.Arguments = raw
+	}
+	return json.Marshal(plain(c))
+}
+
 // Message 是一条对话消息。
 //
 // ProviderMeta 保存厂商不透明字段（如 reasoning_content、thinking signature），

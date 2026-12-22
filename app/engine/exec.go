@@ -250,6 +250,23 @@ func (e *Engine) Subscribe(ctx context.Context, runID string, afterSeq uint64) i
 	return e.subscribe(ctx, e.cfg.Stores, runID, afterSeq, nil)
 }
 
+// endEventGrace 是运行状态变为结束后，等待其结束事件写入的最长时间。
+const endEventGrace = 5 * time.Second
+
+// endedBefore 报告序号不大于 seq 的事件中是否已有终态的结束事件，即订阅者已经读过它。
+func endedBefore(ctx context.Context, sink run.EventSink, runID string, seq uint64) bool {
+	evs, err := sink.Read(ctx, runID, 0, 0)
+	if err != nil {
+		return true
+	}
+	for _, ev := range evs {
+		if ev.Seq <= seq && ev.Type.Ends() && ev.Type != run.EventRunWaiting {
+			return true
+		}
+	}
+	return false
+}
+
 func (e *Engine) subscribe(ctx context.Context, stores Stores, runID string, afterSeq uint64, done <-chan struct{}) iter.Seq2[run.Event, error] {
 	return func(yield func(run.Event, error) bool) {
 		if _, err := stores.Runs.Get(ctx, runID); err != nil {
@@ -279,7 +296,18 @@ func (e *Engine) subscribe(ctx context.Context, stores Stores, runID string, aft
 			if done == nil {
 				// 运行已终止且没有更多事件：直接结束，避免永远等待。
 				if r, err := stores.Runs.Get(ctx, runID); err == nil && r.Status.Terminal() {
-					if more, _ := stores.Events.Read(ctx, runID, last, 1); len(more) == 0 {
+					if more, _ := stores.Events.Read(ctx, runID, last, 1); len(more) > 0 {
+						continue
+					}
+					// 结束事件在状态之后写入：刚结束的运行再等一小会儿，避免漏掉它。
+					left := endEventGrace - time.Since(r.UpdatedAt)
+					if left <= 0 || endedBefore(ctx, stores.Events, runID, last) {
+						return
+					}
+					wctx, cancel := context.WithTimeout(ctx, min(left, endEventGrace))
+					err := stores.Events.Wait(wctx, runID, last)
+					cancel()
+					if err != nil {
 						return
 					}
 					continue
@@ -341,8 +369,8 @@ func (x *execution) asParent() *parentInfo {
 	}
 }
 
-// finish 持久化结局并写入结束事件。持久化不随 ctx 取消。
-func (x *execution) finish(ctx context.Context, out runner.Outcome) run.Event {
+// finish 持久化结局并写入结束事件，返回实际结局（保存失败时会变为 failed）。持久化不随 ctx 取消。
+func (x *execution) finish(ctx context.Context, out runner.Outcome) runner.Outcome {
 	ctx = context.WithoutCancel(ctx)
 	repo := x.stores.Runs
 	now := time.Now()
@@ -358,6 +386,13 @@ func (x *execution) finish(ctx context.Context, out runner.Outcome) run.Event {
 	}
 
 	total := x.settleUsage(out.Usage)
+	if out.Status == run.StatusWaiting {
+		out.Checkpoint.ChildUsage = x.children.get()
+		// 快照没有存下来就无法恢复：不能报告等待审批，否则批准后什么也不会发生。
+		if err := updateRun(ctx, repo, x.run, func(r *run.Run) error { return r.Suspend(out.Checkpoint, now) }); err != nil {
+			out.Status, out.Err = run.StatusFailed, fmt.Errorf("save suspended run: %w", err)
+		}
+	}
 	switch out.Status {
 	case run.StatusCompleted:
 		_ = updateRun(ctx, repo, x.run, func(r *run.Run) error {
@@ -368,14 +403,14 @@ func (x *execution) finish(ctx context.Context, out runner.Outcome) run.Event {
 			r.Checkpoint = nil
 			return r.TransitionTo(run.StatusCompleted, now)
 		})
-		return x.emit(ctx, run.Event{Type: run.EventRunCompleted, Step: out.Checkpoint.Step, Message: &out.Message, Usage: &out.Usage, TotalUsage: &total, References: out.Checkpoint.References})
+		x.emit(ctx, run.Event{Type: run.EventRunCompleted, Step: out.Checkpoint.Step, Message: &out.Message, Usage: &out.Usage, TotalUsage: &total, References: out.Checkpoint.References})
+		return out
 	case run.StatusWaiting:
-		out.Checkpoint.ChildUsage = x.children.get()
-		_ = updateRun(ctx, repo, x.run, func(r *run.Run) error { return r.Suspend(out.Checkpoint, now) })
-		return x.emit(ctx, run.Event{
+		x.emit(ctx, run.Event{
 			Type: run.EventRunWaiting, Step: out.Checkpoint.Step, Message: &out.Message, Usage: &out.Usage, TotalUsage: &total,
 			ApprovalIDs: out.Checkpoint.Awaiting, References: out.Checkpoint.References,
 		})
+		return out
 	}
 
 	x.err = out.Err
@@ -387,7 +422,10 @@ func (x *execution) finish(ctx context.Context, out runner.Outcome) run.Event {
 		r.Error = out.Err.Error()
 		return r.TransitionTo(status, now)
 	})
-	return x.emit(ctx, run.Event{Type: typ, Usage: &out.Usage, TotalUsage: &total, Error: out.Err.Error(), Code: errorCode(out.Err)})
+	// 运行不会再恢复：清除它此前挂起时留下的标记，否则会话会一直拒绝新运行。
+	clearSessionWaiting(ctx, x.stores.Sessions, x.run.SessionID, x.run.ID)
+	x.emit(ctx, run.Event{Type: typ, Usage: &out.Usage, TotalUsage: &total, Error: out.Err.Error(), Code: errorCode(out.Err)})
+	return out
 }
 
 // appendTurn 把本轮消息作为一个原子 Turn 追加到会话（乐观锁）。

@@ -3,8 +3,8 @@
 // 调用方只需导入本包（以及所需的 adapter），内部的 core（run / approval / conversation 等）/ port / app 分层
 // 通过类型别名重导出，见 alias.go。
 //
-// 运行实体默认保存在进程内存（各业务包的 Memory* 实现），开箱即用；多副本部署时用
-// WithStores 换成共享存储实现，同一棵主从 Agent 树应使用同一组存储。
+// 运行实体默认保存在进程内存（各业务包的 Memory* 实现），开箱即用；需要重启后恢复或多副本
+// 部署时用 WithStores 换成持久化存储（如 contrib/sqlstore），同一棵主从 Agent 树应使用同一组存储。
 package agentkit
 
 import (
@@ -27,8 +27,9 @@ type Agent struct {
 }
 
 type options struct {
-	cfg runner.Config
-	eng engine.Config
+	deltaWindow time.Duration
+	cfg         runner.Config
+	eng         engine.Config
 }
 
 // Option 配置 Agent。
@@ -81,6 +82,16 @@ func WithMaxParallelTools(n int) Option { return func(o *options) { o.cfg.MaxPar
 
 // Stores 是运行实体的存储。字段为空时使用内存实现。
 type Stores = engine.Stores
+
+// WithDeltaMerging 把时间窗口内连续的 text_delta / reasoning_delta 合并成一条再写入事件流，
+// 减少持久化存储的写入次数，如 100 * time.Millisecond。代价是流式输出最多延迟一个窗口。
+// 默认（window <= 0）关闭，逐条写入。
+//
+// 其他事件写入前会先写出已合并的内容，顺序不变。Observer 仍实时收到每个增量，但此时增量
+// 尚未写入，其 Seq 为 0。
+func WithDeltaMerging(window time.Duration) Option {
+	return func(o *options) { o.deltaWindow = window }
+}
 
 // WithStores 设置运行、审批、会话与事件存储（为空的字段使用内存实现）。
 func WithStores(s Stores) Option { return func(o *options) { o.eng.Stores = s } }
@@ -146,6 +157,7 @@ func New(name string, opts ...Option) (*Agent, error) {
 	}
 	s := &o.eng.Stores
 	s.FillMemoryDefaults()
+	s.Events = run.MergeDeltas(s.Events, o.deltaWindow)
 	o.eng.Runner = r
 	e, err := engine.New(o.eng)
 	if err != nil {
