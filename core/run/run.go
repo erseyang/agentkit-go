@@ -65,7 +65,9 @@ type Principal struct {
 
 type principalKey struct{}
 
-// WithPrincipal 把发起人身份放进 ctx。框架在调用工具前设置，工具据此做租户隔离与鉴权。
+// WithPrincipal 把发起人身份放进 ctx。框架在每次执行（含恢复与子 Agent）开始时设置，
+// 工具、Retriever、LLM、摘要模型、SkillProvider、PolicyEngine 与 BeforeResume 据此做租户隔离与鉴权。
+// 调用方传入的 ctx 已带有其他身份时会被运行的发起人覆盖。
 func WithPrincipal(ctx context.Context, p Principal) context.Context {
 	return context.WithValue(ctx, principalKey{}, p)
 }

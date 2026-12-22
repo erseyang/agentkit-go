@@ -178,7 +178,7 @@ const (
 var (
 	// CallInfoFrom 在工具内取出调用信息。
 	CallInfoFrom = capability.CallInfoFrom
-	// PrincipalFrom 在工具内取出发起人身份（审批后执行时同样是发起人）。
+	// PrincipalFrom 在工具、Retriever、LLM 等扩展点内取出发起人身份（恢复与审批后执行时同样是发起人）。
 	PrincipalFrom = run.PrincipalFrom
 	// WithPrincipal 把发起人身份放进 ctx（单测中直接调用工具时使用）。
 	WithPrincipal = run.WithPrincipal

@@ -273,6 +273,8 @@ func (r *Runner) Execute(ctx context.Context, req Request, emit func(run.Event))
 	if req.Budget == nil {
 		req.Budget = run.NewCallBudget(r.cfg.Budget)
 	}
+	// 覆盖 ctx 中可能已有的其他身份（如恢复请求带来的审批人），检索、模型、Skill 等环节都据此取得发起人。
+	ctx = run.WithPrincipal(ctx, req.Principal)
 	l := &loop{r: r, req: req, emit: emit, errCount: map[string]int{}}
 	return l.run(ctx)
 }
@@ -743,7 +745,7 @@ func (l *loop) invoke(ctx context.Context, call conversation.ToolCall) (cr callR
 		return callResult{result: errorResult(call, err)}, false
 	}
 
-	tctx := run.WithPrincipal(capability.WithCallInfo(ctx, capability.CallInfo{RunID: l.req.RunID, ToolCallID: call.ID}), l.req.Principal)
+	tctx := capability.WithCallInfo(ctx, capability.CallInfo{RunID: l.req.RunID, ToolCallID: call.ID})
 	resp, err := safeCall(tctx, t, call.Arguments)
 	if err != nil {
 		return fail(err)
@@ -853,6 +855,7 @@ type ExecApprovedRequest struct {
 // PolicyEngine.Evaluate 复核（deny 拒绝执行；require_approval 视为已由本次审批覆盖）。
 // 返回结果内容与是否出错。
 func (r *Runner) ExecApproved(ctx context.Context, req ExecApprovedRequest) run.ToolResult {
+	ctx = run.WithPrincipal(ctx, req.Principal)
 	ap := req.Approval
 	call := conversation.ToolCall{ID: ap.ToolCallID, Name: ap.ToolName, Arguments: ap.EffectiveArgs()}
 	t, ok := r.tools[ap.ToolName]
@@ -876,7 +879,7 @@ func (r *Runner) ExecApproved(ctx context.Context, req ExecApprovedRequest) run.
 			return errorResult(call, err)
 		}
 	}
-	tctx := run.WithPrincipal(capability.WithCallInfo(ctx, capability.CallInfo{RunID: ap.RunID, ToolCallID: ap.ToolCallID, Approver: ap.Approver}), req.Principal)
+	tctx := capability.WithCallInfo(ctx, capability.CallInfo{RunID: ap.RunID, ToolCallID: ap.ToolCallID, Approver: ap.Approver})
 	resp, err := safeCall(tctx, t, call.Arguments)
 	if err != nil {
 		return errorResult(call, err)

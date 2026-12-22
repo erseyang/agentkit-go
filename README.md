@@ -94,6 +94,7 @@ ag, _ := agentkit.New("support",
 - 资料带编号与来源交给模型，标注为外部数据（防间接 Prompt 注入）；`knowledge_retrieved` 事件给出命中的文档，用于展示引用，并写入审计（只记文档 ID，不记正文）。
 - 自动检索的资料放进本轮用户消息，系统提示前缀不变；老轮次的检索资料与 `knowledge_search` 结果在上下文压缩时被折叠。
 - 检索失败不会终止运行，错误写入事件，模型照常回答。
+- `Filter` 只支持键值全部相等；更复杂的权限条件（如「A 且 B，或 C」）在自定义 `Retriever` 中用 `agentkit.PrincipalFrom(ctx)` 取得发起人后自行过滤。
 - `Retriever` 是开放接口：可以接关键词检索、混合检索或托管知识库服务；`VectorStore` 的实现可用 `agenttest.VectorStoreContract` 校验。
 
 ### 流式语音转写
@@ -159,7 +160,7 @@ aligned := speech.AlignSpeakers(sess.Transcript(), segs)
 | `contrib/eval` | 离线批量评测：JSONL 评测集、规则判定与 LLM 评审、JSON / Markdown 报告、基线回归对比、`Main` 命令行入口 | 无 |
 
 contrib 模块在开发期通过 `replace` 指向本仓库根模块；`make ci` 会逐个执行 `go mod tidy -diff`、vet 与 race 测试。
-工具内可用 `agentkit.PrincipalFrom(ctx)` 取得发起人身份（审批后执行同样是发起人），`agentkit.MultiObserver` 组合多个观测器。
+工具、`Retriever`、`LLM`、摘要模型、`SkillProvider`、`PolicyEngine` 与 `BeforeResume` 内都可用 `agentkit.PrincipalFrom(ctx)` 取得发起人身份：以 `RunRequest.Principal`（恢复时为运行快照）为准，覆盖调用方 ctx 中已有的身份；审批人从 `Approval.Approver` 或 `CallInfoFrom(ctx)` 读取。`agentkit.MultiObserver` 组合多个观测器。
 
 ## 当前进度
 

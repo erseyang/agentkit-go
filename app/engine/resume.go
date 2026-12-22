@@ -286,6 +286,8 @@ func executeApproved(ctx context.Context, owner *Engine, stores Stores, ap *appr
 	if ap.Executed {
 		return ap.Result, ap.ResultIsError, nil
 	}
+	// ctx 可能来自审批人的请求，钩子与工具看到的应是发起人。
+	ctx = run.WithPrincipal(ctx, principal)
 	aborted := false
 	if hook != nil {
 		if herr := hook(ctx, BeforeResumeInfo{Approval: ap, Principal: principal}); herr != nil {
