@@ -105,10 +105,14 @@ type Checkpoint struct {
 	// TurnStart 是本轮在 Messages 中的起始下标，完成时从这里切出 Turn 写入会话。
 	TurnStart int `json:"turn_start"`
 	// SessionVersion 是会话乐观锁版本。
-	SessionVersion int64              `json:"session_version"`
-	Step           int                `json:"step"`
-	Usage          conversation.Usage `json:"usage"`
-	BudgetUsed     Budget             `json:"budget_used"`
+	SessionVersion int64 `json:"session_version"`
+	Step           int   `json:"step"`
+	// Usage 是本运行自身到挂起为止的累计用量，恢复后在此基础上继续累加。
+	Usage conversation.Usage `json:"usage"`
+	// ChildUsage 是全部后代子运行到此为止的累计用量（含仍挂起的子运行已消耗的部分）。
+	// 子运行恢复后只补记新增部分。
+	ChildUsage conversation.Usage `json:"child_usage"`
+	BudgetUsed Budget             `json:"budget_used"`
 	// Pending 是尚未拿到真实结果的工具调用（Sync 审批或挂起的子 Agent）。
 	Pending []PendingCall `json:"pending,omitempty"`
 	// Awaiting 是恢复前必须全部决策完的审批单。

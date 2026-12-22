@@ -111,7 +111,8 @@ func (e *Engine) prepareResume(ctx context.Context, stores Stores, runID string,
 			return nil, nil, err
 		}
 		clearSessionWaiting(ctx, stores.Sessions, r.SessionID, r.ID)
-		_, _ = proj.Emit(ctx, run.Event{Type: run.EventRunExpired, ApprovalIDs: cp.Awaiting})
+		own, total := checkpointUsage(cp)
+		_, _ = proj.Emit(ctx, run.Event{Type: run.EventRunExpired, ApprovalIDs: cp.Awaiting, Usage: own, TotalUsage: total})
 		return nil, nil, ErrRunExpired
 	}
 
@@ -133,11 +134,13 @@ func (e *Engine) prepareResume(ctx context.Context, stores Stores, runID string,
 		}
 		release = rel
 	}
-	x := &execution{e: e, stores: stores, run: claimed, principal: principal, proj: proj, release: release, hook: e.cfg.BeforeResume}
+	x := &execution{e: e, stores: stores, run: claimed, principal: principal, proj: proj, release: release, hook: e.cfg.BeforeResume,
+		children: newUsageMeter(cp.ChildUsage)}
 	if parent != nil {
 		x.budget = parent.budget
 		x.refs = runner.RestoreRefs(parent.refs, cp)
 		x.chain = parent.chain
+		x.parentUsage, x.counted = parent.usage, cp.Usage.Add(cp.ChildUsage)
 		x.forward = e.forwarder(stores, claimed.RootID)
 		if x.hook == nil {
 			x.hook = parent.hook
@@ -187,7 +190,7 @@ func (x *execution) continueFrom(ctx context.Context, cp *run.Checkpoint) runner
 	for _, p := range cp.Pending {
 		o, still, err := x.resolve(pctx, cp.Step, p)
 		if err != nil {
-			return runner.Outcome{Status: run.StatusFailed, Checkpoint: cp, Err: err}
+			return runner.Outcome{Status: run.StatusFailed, Usage: cp.Usage, Checkpoint: cp, Err: err}
 		}
 		if still != nil {
 			remaining = append(remaining, *still)
@@ -402,6 +405,7 @@ func (e *Engine) Cancel(ctx context.Context, runID string) error {
 	}
 	clearSessionWaiting(ctx, stores.Sessions, r.SessionID, r.ID)
 	principal, _ := e.cfg.Codec.Decode(r.Principal)
-	_, _ = e.projector(stores, r.ID, principal).Emit(ctx, run.Event{Type: run.EventRunCancelled})
+	own, total := checkpointUsage(r.Checkpoint)
+	_, _ = e.projector(stores, r.ID, principal).Emit(ctx, run.Event{Type: run.EventRunCancelled, Usage: own, TotalUsage: total})
 	return nil
 }

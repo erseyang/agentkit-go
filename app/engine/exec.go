@@ -41,6 +41,10 @@ type execution struct {
 	release   func()
 	err       error            // 失败原因（Stream 用来返回原始错误）
 	hook      BeforeResumeFunc // 本 Agent 的 BeforeResume，未设置时沿用父 Agent 的
+
+	children    *usageMeter        // 后代子运行的累计用量
+	parentUsage *usageMeter        // 子运行：父运行的 children
+	counted     conversation.Usage // 子运行：挂起前已计入父运行的累计用量
 }
 
 // parentInfo 经 ctx 传给子 Agent 工具。
@@ -53,6 +57,7 @@ type parentInfo struct {
 	blob      []byte
 	budget    *run.CallBudget
 	refs      *run.RefTable
+	usage     *usageMeter // 父运行的 children
 	hook      BeforeResumeFunc
 }
 
@@ -138,6 +143,8 @@ func (e *Engine) prepareStart(ctx context.Context, req StartRequest) (*execution
 		proj:    e.projector(stores, id, req.Principal),
 		release: release,
 		hook:    e.cfg.BeforeResume,
+
+		children: newUsageMeter(conversation.Usage{}),
 	}
 	msgs := append(slices.Clone(history), req.Input...)
 	rreq := runner.Request{
@@ -330,7 +337,7 @@ func (x *execution) asParent() *parentInfo {
 	return &parentInfo{
 		stores: x.stores, runID: x.run.ID, rootID: x.run.RootID,
 		chain:     append(slices.Clone(x.chain), x.e.name),
-		principal: x.principal, blob: x.run.Principal, budget: x.budget, refs: x.refs, hook: x.hook,
+		principal: x.principal, blob: x.run.Principal, budget: x.budget, refs: x.refs, usage: x.children, hook: x.hook,
 	}
 }
 
@@ -350,6 +357,7 @@ func (x *execution) finish(ctx context.Context, out runner.Outcome) run.Event {
 		}
 	}
 
+	total := x.settleUsage(out.Usage)
 	switch out.Status {
 	case run.StatusCompleted:
 		_ = updateRun(ctx, repo, x.run, func(r *run.Run) error {
@@ -360,11 +368,12 @@ func (x *execution) finish(ctx context.Context, out runner.Outcome) run.Event {
 			r.Checkpoint = nil
 			return r.TransitionTo(run.StatusCompleted, now)
 		})
-		return x.emit(ctx, run.Event{Type: run.EventRunCompleted, Step: out.Checkpoint.Step, Message: &out.Message, Usage: &out.Usage, References: out.Checkpoint.References})
+		return x.emit(ctx, run.Event{Type: run.EventRunCompleted, Step: out.Checkpoint.Step, Message: &out.Message, Usage: &out.Usage, TotalUsage: &total, References: out.Checkpoint.References})
 	case run.StatusWaiting:
+		out.Checkpoint.ChildUsage = x.children.get()
 		_ = updateRun(ctx, repo, x.run, func(r *run.Run) error { return r.Suspend(out.Checkpoint, now) })
 		return x.emit(ctx, run.Event{
-			Type: run.EventRunWaiting, Step: out.Checkpoint.Step, Message: &out.Message, Usage: &out.Usage,
+			Type: run.EventRunWaiting, Step: out.Checkpoint.Step, Message: &out.Message, Usage: &out.Usage, TotalUsage: &total,
 			ApprovalIDs: out.Checkpoint.Awaiting, References: out.Checkpoint.References,
 		})
 	}
@@ -378,7 +387,7 @@ func (x *execution) finish(ctx context.Context, out runner.Outcome) run.Event {
 		r.Error = out.Err.Error()
 		return r.TransitionTo(status, now)
 	})
-	return x.emit(ctx, run.Event{Type: typ, Error: out.Err.Error(), Code: errorCode(out.Err)})
+	return x.emit(ctx, run.Event{Type: typ, Usage: &out.Usage, TotalUsage: &total, Error: out.Err.Error(), Code: errorCode(out.Err)})
 }
 
 // appendTurn 把本轮消息作为一个原子 Turn 追加到会话（乐观锁）。

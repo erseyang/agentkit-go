@@ -88,17 +88,32 @@ type Usage struct {
 	CompletionTokens int `json:"completion_tokens"`
 	CachedTokens     int `json:"cached_tokens,omitempty"`
 	ReasoningTokens  int `json:"reasoning_tokens,omitempty"`
+	// Estimated 表示其中至少有一部分是估算值：厂商没有返回用量（如调用中途被取消）时，
+	// 按请求与已收到内容的字节数折算。看不到的思考内容无法计入，估算可能偏低。
+	Estimated bool `json:"estimated,omitempty"`
 }
 
 // Total 返回 Prompt 与 Completion 之和。
 func (u Usage) Total() int { return u.PromptTokens + u.CompletionTokens }
 
-// Add 返回两份用量之和。
+// Add 返回两份用量之和；任意一份含估算值时，结果也标记为估算。
 func (u Usage) Add(o Usage) Usage {
 	return Usage{
 		PromptTokens:     u.PromptTokens + o.PromptTokens,
 		CompletionTokens: u.CompletionTokens + o.CompletionTokens,
 		CachedTokens:     u.CachedTokens + o.CachedTokens,
 		ReasoningTokens:  u.ReasoningTokens + o.ReasoningTokens,
+		Estimated:        u.Estimated || o.Estimated,
+	}
+}
+
+// Sub 返回 u 比 o 多出的用量，用于从累计值中扣除已计入的部分。Estimated 沿用 u。
+func (u Usage) Sub(o Usage) Usage {
+	return Usage{
+		PromptTokens:     u.PromptTokens - o.PromptTokens,
+		CompletionTokens: u.CompletionTokens - o.CompletionTokens,
+		CachedTokens:     u.CachedTokens - o.CachedTokens,
+		ReasoningTokens:  u.ReasoningTokens - o.ReasoningTokens,
+		Estimated:        u.Estimated,
 	}
 }

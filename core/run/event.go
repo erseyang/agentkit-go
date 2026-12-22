@@ -31,7 +31,27 @@ const (
 	EventContextCompacted EventType = "context_compacted"
 	// EventKnowledgeRetrieved 表示完成了一次知识检索（Retrieval 给出命中的片段，用于展示引用与审计）。
 	EventKnowledgeRetrieved EventType = "knowledge_retrieved"
+	// EventModelCall 表示一次模型调用结束（ModelCall 给出该次用量）。每次调用恰好一个，
+	// 包括没有工具调用的最后一步、失败或被取消的调用，以及上下文压缩的摘要调用。
+	EventModelCall EventType = "model_call"
 )
+
+// ModelCall 的用途。
+const (
+	PurposeInference = "inference" // 推理循环中的一步
+	PurposeSummary   = "summary"   // 上下文压缩生成摘要
+)
+
+// ModelCall 是一次模型调用的用量记录。
+type ModelCall struct {
+	Purpose string `json:"purpose"`
+	// Model 是请求中指定的模型名；为空表示未指定，使用适配器配置的默认模型。
+	Model string `json:"model,omitempty"`
+	// Usage 仅为这一次调用的用量，不是累计值。请求被厂商拒绝（如限流、参数错误）时为零。
+	Usage conversation.Usage `json:"usage"`
+	// Error 是调用失败或中断的原因，成功时为空。
+	Error string `json:"error,omitempty"`
+}
 
 // Ends 报告该事件是否结束一段事件流（终态或挂起）。
 // 挂起的运行恢复后会在同一 RunID 下继续追加事件。
@@ -82,9 +102,26 @@ type Event struct {
 	// Approver 是 approval_decided 等事件中的审批人。
 	Approver string                `json:"approver,omitempty"`
 	Message  *conversation.Message `json:"message,omitempty"`
-	Usage    *conversation.Usage   `json:"usage,omitempty"`
-	Error    string                `json:"error,omitempty"`
-	Code     string                `json:"code,omitempty"`
+	// Usage 与 TotalUsage 都是累计值，只出现在结束事件上（run_completed / run_failed /
+	// run_cancelled / run_waiting / run_expired）：
+	//
+	//   - Usage 只含本运行自身的模型调用（推理与摘要），不含子 Agent；
+	//   - TotalUsage = Usage + 全部后代子运行的用量。
+	//
+	// 两者都从运行首次开始时累计，挂起恢复后在原有基础上继续累加，不会清零。因此同一
+	// RunID 的多个结束事件不能相加，应以 Seq 最大的一个为准。
+	//
+	// 统计时任选一种口径，不要混用：
+	//
+	//   - 逐次入账：累加所有运行（含子运行）的 model_call 事件，按 RunID + Seq 去重；
+	//   - 按根运行：只取根运行最后一个结束事件的 TotalUsage；
+	//   - 按 Agent：对每个运行（含子运行）取最后一个结束事件的 Usage 再相加。
+	Usage      *conversation.Usage `json:"usage,omitempty"`
+	TotalUsage *conversation.Usage `json:"total_usage,omitempty"`
+	// ModelCall 是 model_call 的详情。
+	ModelCall *ModelCall `json:"model_call,omitempty"`
+	Error     string     `json:"error,omitempty"`
+	Code      string     `json:"code,omitempty"`
 	// Compaction 是 context_compacted 的压缩详情。
 	Compaction *Compaction `json:"compaction,omitempty"`
 	// Retrieval 是 knowledge_retrieved 的检索详情。

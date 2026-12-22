@@ -102,6 +102,35 @@ if errors.Is(err, agentkit.ErrorRateLimited) { /* 各厂商通用 */ }
 
 新增其他厂商或接口时，在 `adapter/` 下新建包：请求发送、SSE 读取与错误归类复用 `adapter/internal/llmhttp`，只需编写请求构造、事件解析与错误体解析；再用 `agenttest.LLMContract` 跑通共用用例，用 `agenttest.LLMLiveContract` 做真实接口测试。
 
+### 用量统计
+
+agentkit 负责采集用量，价格、账单与额度由调用方留存和计算。
+
+| 位置 | 含义 |
+| :--- | :--- |
+| `model_call` 事件的 `ModelCall.Usage` | 单次模型调用的用量，非累计。每次调用恰好一个，含最后一步、失败或取消的调用与摘要调用 |
+| 结束事件的 `Usage` | 本运行自身的累计用量，不含子 Agent |
+| 结束事件的 `TotalUsage` | 本运行与全部后代子运行的累计用量 |
+
+结束事件指 `run_completed` / `run_failed` / `run_cancelled` / `run_waiting` / `run_expired`。`Run` / `ResumeRun` 的 `Result` 也带这两个累计值，失败或取消时与 `error` 一起返回。
+
+按人统计每日额度，推荐在 `Observer` 中逐次入账：
+
+```go
+func (m *Meter) OnEvent(ctx context.Context, ev agentkit.StreamEvent) {
+	if ev.Type != agentkit.EventModelCall {
+		return
+	}
+	p, _ := agentkit.PrincipalFrom(ctx) // 始终是发起人，不是审批人
+	m.enqueue(p.Subject, ev.RunID, ev.Seq, ev.Time, ev.ModelCall) // 以 RunID + Seq 为唯一键入库；不要阻塞
+}
+```
+
+- 子 Agent 的事件只发给它自己的 `Observer`：逐次入账时每个子 Agent 都要设置 `WithObserver`；只读根运行事件流的，用 `TotalUsage`。两种口径不要相加。
+- **挂起与恢复**：累计值从运行首次开始时算起，恢复后继续累加。`run_waiting` 与之后的 `run_completed` 不能相加，同一 `RunID` 取最后一个结束事件。跨天的运行请用 `model_call` 按 `Time` 归日。
+- **估算**：厂商没有返回用量时（取消、超时、中途断流，或接口不返回用量），按字节数折算并标记 `Estimated`；估算值同样计入预算。看不到的思考内容无法计入，可能偏低。被厂商拒绝或没有连上的请求记为 0。
+- 用量不含向量化（`Embedder`）与缓存写入 Token 的单独计数。
+
 ### 知识检索（RAG）
 
 ```go
@@ -195,7 +224,7 @@ aligned := speech.AlignSpeakers(sess.Transcript(), segs)
 | `contrib/eval` | 离线批量评测：JSONL 评测集、规则判定与 LLM 评审、JSON / Markdown 报告、基线回归对比、`Main` 命令行入口 | 无 |
 
 contrib 模块在开发期通过 `replace` 指向本仓库根模块；`make ci` 会逐个执行 `go mod tidy -diff`、vet 与 race 测试。
-工具、`Retriever`、`LLM`、摘要模型、`SkillProvider`、`PolicyEngine` 与 `BeforeResume` 内都可用 `agentkit.PrincipalFrom(ctx)` 取得发起人身份：以 `RunRequest.Principal`（恢复时为运行快照）为准，覆盖调用方 ctx 中已有的身份；审批人从 `Approval.Approver` 或 `CallInfoFrom(ctx)` 读取。`agentkit.MultiObserver` 组合多个观测器。
+工具、`Retriever`、`LLM`、摘要模型、`SkillProvider`、`PolicyEngine`、`Observer` 与 `BeforeResume` 内都可用 `agentkit.PrincipalFrom(ctx)` 取得发起人身份：以 `RunRequest.Principal`（恢复时为运行快照）为准，覆盖调用方 ctx 中已有的身份；审批人从 `Approval.Approver` 或 `CallInfoFrom(ctx)` 读取。`agentkit.MultiObserver` 组合多个观测器。
 
 ## 当前进度
 

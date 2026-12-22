@@ -41,7 +41,8 @@ func (p *Projector) Emit(ctx context.Context, ev run.Event) (run.Event, error) {
 		ev.Time = time.Now()
 	}
 	ev.SchemaVersion = run.SchemaVersion
-	pctx := context.WithoutCancel(ctx)
+	// Observer 与审计据 ctx 中的发起人按人统计；恢复或决策请求的 ctx 可能带的是审批人。
+	pctx := run.WithPrincipal(context.WithoutCancel(ctx), p.Principal)
 	stored, err := p.Sink.Append(pctx, ev)
 	if err != nil {
 		return ev, err

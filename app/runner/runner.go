@@ -134,7 +134,8 @@ type Outcome struct {
 	Status run.Status
 	// Message 是最终回复；waiting 时是阶段性结论（可能为空）。
 	Message conversation.Message
-	Usage   conversation.Usage
+	// Usage 是本运行自身的累计用量（含 Checkpoint 中挂起前的部分），不含子 Agent。
+	Usage conversation.Usage
 	// Checkpoint 是结束时的完整状态；waiting 时据此恢复，completed 时用于写入会话。
 	Checkpoint *run.Checkpoint
 	Err        error
@@ -229,7 +230,7 @@ func (r *Runner) Tools() []capability.Tool {
 //
 // 消费端中途 break 时，底层模型连接与全部工具协程都会被取消并等待退出。
 // 运行失败时最后一个事件为 run_failed，且同时携带非 nil error；
-// 挂起时最后一个事件为 run_waiting。
+// 挂起时最后一个事件为 run_waiting。结束事件只带 Usage：子 Agent 的用量由 Engine 汇总。
 func (r *Runner) Stream(ctx context.Context, req Request) iter.Seq2[run.Event, error] {
 	return func(yield func(run.Event, error) bool) {
 		ctx, cancel := context.WithCancel(ctx)
@@ -258,7 +259,7 @@ func (r *Runner) Stream(ctx context.Context, req Request) iter.Seq2[run.Event, e
 		case run.StatusWaiting:
 			send(run.Event{Type: run.EventRunWaiting, Step: out.Checkpoint.Step, Message: &out.Message, Usage: &out.Usage, References: out.Checkpoint.References}, nil)
 		default:
-			send(run.Event{Type: run.EventRunFailed, Error: out.Err.Error()}, out.Err)
+			send(run.Event{Type: run.EventRunFailed, Usage: &out.Usage, Error: out.Err.Error()}, out.Err)
 		}
 	}
 }
@@ -534,13 +535,9 @@ func (l *loop) compact(ctx context.Context) error {
 	st := &contextmgr.State{Messages: l.msgs, TurnStart: l.turnStart, TurnBounds: l.turnBounds, Summary: l.summary,
 		Compacted: l.compacted, Dropped: l.dropped}
 	var budgetErr error
-	info := contextmgr.NewCompactor(cfg, l.est).Compact(ctx, st, func(u conversation.Usage) error {
-		l.usage = l.usage.Add(u)
-		if err := l.req.Budget.AddTokens(u.Total()); err != nil {
-			budgetErr = err
-			return err
-		}
-		return nil
+	info := contextmgr.NewCompactor(cfg, l.est).Compact(ctx, st, func(m run.ModelCall) error {
+		budgetErr = l.record(m)
+		return budgetErr
 	})
 	if budgetErr != nil {
 		return budgetErr
@@ -631,12 +628,43 @@ func (l *loop) selectTools(ctx context.Context) {
 	}
 }
 
-// callLLM 调用模型并转发增量事件。
+// record 记录一次模型调用：计入累计用量、发出 model_call 事件并计入预算。
+func (l *loop) record(m run.ModelCall) error {
+	l.usage = l.usage.Add(m.Usage)
+	l.emit(run.Event{Type: run.EventModelCall, Step: l.step, ModelCall: &m})
+	return l.req.Budget.AddTokens(m.Usage.Total())
+}
+
+// callLLM 调用模型并转发增量事件。无论成败，调用结束后都记录一次用量。
 func (l *loop) callLLM(ctx context.Context, msgs []conversation.Message) (conversation.Message, error) {
+	if err := ctx.Err(); err != nil {
+		return conversation.Message{}, err // 压缩期间已取消：没有发起调用
+	}
+	msg, reported, outBytes, err := l.streamLLM(ctx, msgs)
+
+	call := run.ModelCall{Purpose: run.PurposeInference, Model: l.r.cfg.Model}
+	if err != nil {
+		call.Error = err.Error()
+	}
+	prompt := 0
+	switch {
+	case reported != nil:
+		call.Usage, prompt = *reported, reported.PromptTokens
+	case contextmgr.Billable(ctx, err, outBytes):
+		call.Usage = l.est.EstimateUsage(l.summary, l.msgs, outBytes)
+	}
+	l.est.Observe(prompt, len(l.msgs)) // 估算值不作为后续估算的基线
+	if berr := l.record(call); err == nil {
+		err = berr
+	}
+	return msg, err
+}
+
+// streamLLM 读取一次流式响应。usage 为空表示厂商没有返回用量；
+// outBytes 是已收到的输出字节数，用于估算。
+func (l *loop) streamLLM(ctx context.Context, msgs []conversation.Message) (msg conversation.Message, usage *conversation.Usage, outBytes int, err error) {
 	var text strings.Builder
-	var prompt int
-	defer func() { l.est.Observe(prompt, len(l.msgs)) }()
-	msg := conversation.Message{Role: conversation.RoleAssistant}
+	msg.Role = conversation.RoleAssistant
 	req := port.ChatRequest{
 		Model:          l.r.cfg.Model,
 		Messages:       msgs,
@@ -645,10 +673,21 @@ func (l *loop) callLLM(ctx context.Context, msgs []conversation.Message) (conver
 	}
 	for ch, err := range l.r.cfg.LLM.Stream(ctx, req) {
 		if err != nil {
-			return msg, err
+			return msg, usage, outBytes, err
+		}
+		if ch.Usage != nil {
+			sum := *ch.Usage
+			if usage != nil {
+				sum = usage.Add(sum)
+			}
+			usage = &sum
+		}
+		outBytes += len(ch.TextDelta) + len(ch.ReasoningDelta)
+		for _, tc := range ch.ToolCalls {
+			outBytes += len(tc.Name) + len(tc.Arguments)
 		}
 		if err := ctx.Err(); err != nil {
-			return msg, err
+			return msg, usage, outBytes, err
 		}
 		if ch.ReasoningDelta != "" {
 			l.emit(run.Event{Type: run.EventReasoningDelta, Step: l.step, Delta: ch.ReasoningDelta})
@@ -664,21 +703,14 @@ func (l *loop) callLLM(ctx context.Context, msgs []conversation.Message) (conver
 			}
 			msg.ProviderMeta[k] = v
 		}
-		if ch.Usage != nil {
-			prompt = ch.Usage.PromptTokens
-			l.usage = l.usage.Add(*ch.Usage)
-			if err := l.req.Budget.AddTokens(ch.Usage.Total()); err != nil {
-				return msg, err
-			}
-		}
 	}
 	if err := ctx.Err(); err != nil {
-		return msg, err
+		return msg, usage, outBytes, err
 	}
 	if text.Len() > 0 {
 		msg.Parts = []conversation.ContentPart{conversation.TextPart(text.String())}
 	}
-	return msg, nil
+	return msg, usage, outBytes, nil
 }
 
 // callResult 是一次工具调用的完整结果（在工具协程中产生，由执行协程统一发出事件）。

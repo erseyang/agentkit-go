@@ -252,10 +252,14 @@ func (a *Agent) Shutdown(ctx context.Context) error { return a.engine.Shutdown(c
 // Result 是一次阻塞运行的结果。
 type Result struct {
 	RunID string
-	// Status 为 completed，或挂起时为 waiting（此时 Message 是阶段性结论）。
+	// Status 为 completed，或挂起时为 waiting（此时 Message 是阶段性结论）；
+	// 与 error 一起返回时为 failed / cancelled / expired。
 	Status  RunStatus
 	Message Message
-	Usage   Usage
+	// Usage 是本运行自身的累计用量，TotalUsage 另含全部子 Agent 运行。挂起恢复后都会
+	// 继续累加，同一 RunID 以最后一次的结果为准，不要相加。
+	Usage      Usage
+	TotalUsage Usage
 	// ApprovalIDs 是挂起时恢复前必须决策的审批单。
 	ApprovalIDs []string
 	// References 是本次运行（含子 Agent）检索到的全部片段，Index 对应回答中的 [编号]。
@@ -265,42 +269,53 @@ type Result struct {
 // Text 返回最终回复文本。
 func (r *Result) Text() string { return r.Message.Text() }
 
-// Run 阻塞执行直到完成或挂起。
+// Run 阻塞执行直到完成或挂起。运行开始后失败或被取消时，返回 error 的同时
+// 也返回 Result，其中有 RunID、Status 与已消耗的用量；没能开始时 Result 为 nil。
 func (a *Agent) Run(ctx context.Context, req RunRequest) (*Result, error) {
 	return collect(a.RunStream(ctx, req))
 }
 
-// ResumeRun 阻塞恢复挂起的运行，直到完成或再次挂起。
+// ResumeRun 阻塞恢复挂起的运行，直到完成或再次挂起。失败时的返回值同 Run。
 func (a *Agent) ResumeRun(ctx context.Context, runID string) (*Result, error) {
 	return collect(a.ResumeStream(ctx, runID))
 }
 
 func collect(events iter.Seq2[StreamEvent, error]) (*Result, error) {
 	for ev, err := range events {
-		if err != nil {
-			return nil, err
-		}
-		var status RunStatus
+		res := &Result{RunID: ev.RunID, ApprovalIDs: ev.ApprovalIDs, References: ev.References}
 		switch ev.Type {
 		case EventRunCompleted:
-			status = run.StatusCompleted
+			res.Status = run.StatusCompleted
 		case EventRunWaiting:
-			status = run.StatusWaiting
+			res.Status = run.StatusWaiting
+		case EventRunFailed:
+			res.Status = run.StatusFailed
 		case EventRunCancelled:
-			return nil, context.Canceled
+			res.Status = run.StatusCancelled
+			if err == nil {
+				err = context.Canceled
+			}
 		case EventRunExpired:
-			return nil, ErrRunExpired
+			res.Status = run.StatusExpired
+			if err == nil {
+				err = ErrRunExpired
+			}
 		default:
+			if err != nil {
+				return nil, err
+			}
 			continue
 		}
-		res := &Result{RunID: ev.RunID, Status: status, ApprovalIDs: ev.ApprovalIDs, References: ev.References}
 		if ev.Message != nil {
 			res.Message = *ev.Message
 		}
 		if ev.Usage != nil {
 			res.Usage = *ev.Usage
 		}
-		return res, nil
+		if ev.TotalUsage != nil {
+			res.TotalUsage = *ev.TotalUsage
+		}
+		return res, err
 	}
 	return nil, errors.New("agentkit: run ended without completion")
 }

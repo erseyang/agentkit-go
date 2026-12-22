@@ -419,7 +419,7 @@ func TestEventSequenceAndAssembly(t *testing.T) {
 			t.Errorf("event %d metadata = %+v", i, ev)
 		}
 	}
-	want := "run_started,reasoning_delta,tool_call,tool_result,step_completed,text_delta,text_delta,run_completed"
+	want := "run_started,reasoning_delta,model_call,tool_call,tool_result,step_completed,text_delta,text_delta,model_call,run_completed"
 	if strings.Join(types, ",") != want {
 		t.Errorf("types = %s", strings.Join(types, ","))
 	}

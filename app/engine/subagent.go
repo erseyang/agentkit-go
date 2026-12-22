@@ -72,7 +72,7 @@ func (t *subAgentTool) Call(ctx context.Context, args json.RawMessage) (capabili
 	if parent == nil {
 		// 不在 Engine 管理的运行中（如直接调用）：以子 Agent 自己的存储独立运行。
 		blob, _ := e.cfg.Codec.Encode(run.Principal{})
-		parent = &parentInfo{stores: e.cfg.Stores, blob: blob, budget: run.NewCallBudget(e.cfg.Runner.Config().Budget), refs: run.NewRefTable(nil)}
+		parent = &parentInfo{stores: e.cfg.Stores, blob: blob, budget: run.NewCallBudget(e.cfg.Runner.Config().Budget), refs: run.NewRefTable(nil), usage: newUsageMeter(conversation.Usage{})}
 	}
 	x, err := e.newChild(ctx, parent)
 	if err != nil {
@@ -118,7 +118,8 @@ func (e *Engine) newChild(ctx context.Context, parent *parentInfo) (*execution, 
 	x := &execution{
 		e: e, stores: parent.stores, run: r, principal: parent.principal, budget: parent.budget, refs: parent.refs,
 		chain: parent.chain, proj: e.projector(parent.stores, id, parent.principal), release: func() {},
-		hook: e.cfg.BeforeResume,
+		hook:     e.cfg.BeforeResume,
+		children: newUsageMeter(conversation.Usage{}), parentUsage: parent.usage,
 	}
 	if x.hook == nil {
 		x.hook = parent.hook

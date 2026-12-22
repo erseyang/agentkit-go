@@ -84,6 +84,8 @@ type (
 	RunRecord = run.Run
 	// StreamEvent 是推送给调用方的事件。
 	StreamEvent = run.Event
+	// ModelCall 是 model_call 事件中单次模型调用的用量。
+	ModelCall = run.ModelCall
 )
 
 // 审批。
@@ -173,6 +175,11 @@ const (
 	EventRunExpired        = run.EventRunExpired
 	EventHeartbeat         = run.EventHeartbeat
 	EventContextCompacted  = run.EventContextCompacted
+	// EventModelCall 在每次模型调用结束时发出，带该次用量（含失败、取消与摘要调用）。
+	EventModelCall = run.EventModelCall
+
+	PurposeInference = run.PurposeInference
+	PurposeSummary   = run.PurposeSummary
 	// EventKnowledgeRetrieved 是知识检索事件（命中的文档与相关度，用于展示引用）。
 	EventKnowledgeRetrieved = run.EventKnowledgeRetrieved
 
