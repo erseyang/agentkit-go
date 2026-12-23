@@ -55,7 +55,7 @@ err = ag.Resume(ctx, runID) // Sync 审批全部决策后恢复，事件续写�
 - 多副本部署：请求、审批与恢复可能落在不同副本上；
 - 需要断线续读，或保留会话历史。
 
-> `contrib/sqlstore` 依赖根模块 v0.9.1 之后的功能，随下一版本发布后才能通过 `go get` 使用。SQLite 已通过全部契约测试与重启恢复测试；PostgreSQL 的测试已编写，但尚未在真实实例上运行，使用前请先执行 `make contrib-integration`。
+> `contrib/sqlstore` 需要根模块 v0.9.3 以上。SQLite 已通过全部契约测试与重启恢复测试；PostgreSQL 的测试已编写，但尚未在真实实例上运行，使用前请先执行 `make contrib-integration`。
 
 **1. 建表。** 框架不会自动建表。导出建表语句，纳入自己的迁移工具：
 
@@ -450,7 +450,7 @@ aligned := speech.AlignSpeakers(sess.Transcript(), segs)
 | `contrib/speech/openai` | OpenAI 语音转写：`Realtime`（转写会话，默认 `gpt-live-transcribe`；本地停顿检测 commit 或服务端 VAD，按 commit 顺序输出 final，内部 16k→24k 重采样）、`Batch`（`gpt-4o-transcribe-diarize` + `diarized_json`，带说话人） | `github.com/coder/websocket` |
 | `contrib/eval` | 离线批量评测：JSONL 评测集、规则判定与 LLM 评审、JSON / Markdown 报告、基线回归对比、`Main` 命令行入口 | 无 |
 
-contrib 模块依赖已发布的根模块版本；用到未发布功能的模块（目前是 `contrib/sqlstore`）暂时以 `replace` 指向本仓库，发版后改为依赖新版本；`make ci` 会逐个执行 `go mod tidy -diff`、vet 与 race 测试。
+contrib 模块依赖已发布的根模块版本（`contrib/sqlstore`、`contrib/redisstream` 与 `contrib/mcp` 需要 v0.9.3 以上）；开发中用到未发布的功能时，可暂时以 `replace` 指向本仓库，发布该模块前改为依赖新版本；`make ci` 会逐个执行 `go mod tidy -diff`、vet 与 race 测试。
 工具、`Retriever`、`LLM`、摘要模型、`SkillProvider`、`PolicyEngine`、`Observer` 与 `BeforeResume` 内都可用 `agentkit.PrincipalFrom(ctx)` 取得发起人身份：以 `RunRequest.Principal`（恢复时为运行快照）为准，覆盖调用方 ctx 中已有的身份；审批人从 `Approval.Approver` 或 `CallInfoFrom(ctx)` 读取。`agentkit.MultiObserver` 组合多个观测器。
 
 ## 当前进度

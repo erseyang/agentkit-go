@@ -4,7 +4,7 @@ go 1.23.0
 
 toolchain go1.25.13
 
-require go.qbxhub.com/agentkit-go v0.9.1
+require go.qbxhub.com/agentkit-go v0.9.3
 
 require (
 	github.com/google/jsonschema-go v0.4.2 // indirect
