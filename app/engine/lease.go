@@ -267,7 +267,7 @@ func (e *Engine) recoverRun(ctx context.Context, repo run.LeaseRepository, id st
 	principal, _ := e.cfg.Codec.Decode(r.Principal)
 	proj := e.projector(stores, r.ID, principal)
 	proj.Agent, proj.Token = r.AgentName, lease.Token
-	_, err = proj.Emit(ctx, run.Event{Type: run.EventRunFailed, Usage: &own, TotalUsage: &total,
+	_, err = emitFinal(ctx, proj, run.Event{Type: run.EventRunFailed, Usage: &own, TotalUsage: &total,
 		Error: run.ErrInterrupted.Error(), Code: run.CodeInterrupted})
 	return err
 }

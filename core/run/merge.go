@@ -2,6 +2,7 @@ package run
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"sync"
 	"time"
@@ -13,7 +14,8 @@ import (
 //   - 只合并类型、Agent 与步数都相同的相邻增量；合并后的事件沿用第一条的时间；
 //   - 其他事件写入前，先写出该运行已合并的内容，保证顺序；
 //   - 增量的 Append 立即返回，返回的事件 Seq 为 0（尚未写入）；
-//   - 合并的内容写入失败时被丢弃，不影响后续事件（完整文本仍在终态事件的 Message 中）。
+//   - 合并的内容写入失败时，该运行之后的写入都返回这个错误，直到结束事件（见 EventType.Ends）：
+//     结束事件照常写入并清除错误，使运行能以失败收尾。
 func MergeDeltas(sink EventSink, window time.Duration) EventSink {
 	if window <= 0 {
 		return sink
@@ -50,6 +52,7 @@ type mergeBuffer struct {
 	token   int64  // pending 的租约令牌，0 表示不带令牌
 	text    strings.Builder
 	ctx     context.Context
+	err     error  // 合并的内容写入失败；非空时占用一个引用，保证不随缓冲一起释放
 	batch   uint64 // 每次写出后递增，让过期的计时器失效
 }
 
@@ -94,10 +97,20 @@ func (m *mergingSink) append(ctx context.Context, ev Event, token int64) (Event,
 
 	if ev.Type != EventTextDelta && ev.Type != EventReasoningDelta {
 		m.flush(b)
+		if b.err != nil {
+			if !ev.Type.Ends() {
+				return ev, b.err
+			}
+			b.err = nil
+			m.release(ev.RunID, b)
+		}
 		return m.write(ctx, ev, token)
 	}
 	if p := b.pending; p != nil && (p.Type != ev.Type || p.Agent != ev.Agent || p.Step != ev.Step || b.token != token) {
 		m.flush(b)
+	}
+	if b.err != nil {
+		return ev, b.err
 	}
 	b.text.WriteString(ev.Delta)
 	if b.pending == nil {
@@ -129,5 +142,9 @@ func (m *mergingSink) flush(b *mergeBuffer) {
 	b.pending = nil
 	b.text.Reset()
 	b.batch++
-	_, _ = m.write(b.ctx, ev, b.token)
+	// 失去租约不必记录：该执行方之后的写入同样会被拒绝。
+	if _, err := m.write(b.ctx, ev, b.token); err != nil && !errors.Is(err, ErrLeaseLost) && b.err == nil {
+		b.err = err
+		m.acquire(ev.RunID)
+	}
 }

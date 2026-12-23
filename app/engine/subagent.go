@@ -81,7 +81,7 @@ func (t *subAgentTool) Call(ctx context.Context, args json.RawMessage) (capabili
 	if err != nil {
 		return capability.ToolResponse{}, err
 	}
-	ctx, stop := x.lease.hold(ctx)
+	ctx, stop := x.hold(ctx)
 	defer stop()
 	x.emit(ctx, run.Event{Type: run.EventRunStarted})
 	out := x.execute(ctx, runner.Request{Messages: []conversation.Message{conversation.NewText(conversation.RoleUser, in.Task)}})
@@ -103,7 +103,7 @@ func (t *subAgentTool) ResumePending(ctx context.Context, p capability.Pending) 
 	case err != nil:
 		return capability.ToolResponse{}, err
 	}
-	ctx, stop := x.lease.hold(ctx)
+	ctx, stop := x.hold(ctx)
 	defer stop()
 	return x.toolResponse(ctx, x.continueFrom(ctx, cp))
 }

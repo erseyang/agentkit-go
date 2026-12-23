@@ -112,8 +112,8 @@ func (e *Engine) prepareResume(ctx context.Context, stores Stores, runID string,
 		}
 		clearSessionWaiting(ctx, stores.Sessions, r.SessionID, r.ID)
 		own, total := checkpointUsage(cp)
-		_, _ = proj.Emit(ctx, run.Event{Type: run.EventRunExpired, ApprovalIDs: cp.Awaiting, Usage: own, TotalUsage: total})
-		return nil, nil, ErrRunExpired
+		_, err := emitFinal(ctx, proj, run.Event{Type: run.EventRunExpired, ApprovalIDs: cp.Awaiting, Usage: own, TotalUsage: total})
+		return nil, nil, errors.Join(ErrRunExpired, err)
 	}
 
 	// 先准入再抢占：准入失败时运行仍是 waiting，稍后可重试；排队等待准入也不占用租约。
@@ -192,6 +192,9 @@ func (x *execution) continueFrom(ctx context.Context, cp *run.Checkpoint) runner
 	var outcomes []map[string]any
 	var remaining []run.PendingCall
 	for _, p := range cp.Pending {
+		if x.eventErr != nil { // 事件写不进去：不再执行已批准的工具
+			return runner.Outcome{Status: run.StatusFailed, Usage: cp.Usage, Checkpoint: cp, Err: x.eventErr}
+		}
 		o, still, err := x.resolve(pctx, cp.Step, p)
 		if err != nil {
 			return runner.Outcome{Status: run.StatusFailed, Usage: cp.Usage, Checkpoint: cp, Err: err}
@@ -329,7 +332,8 @@ func executeApproved(ctx context.Context, owner *Engine, stores Stores, ap *appr
 //   - Async 审批被批准后立即以发起人身份执行工具，结果记录在审批单上；
 //   - Sync 审批只记录决策，之后调用 Resume 继续运行。
 //
-// 决策与执行结果都会作为事件写入根运行的事件流并记入审计。
+// 决策与执行结果都会作为事件写入根运行的事件流并记入审计。只有事件写不进去时，决策与
+// 执行仍然有效，返回审批单的同时返回 run.ErrEventStore。
 func (e *Engine) Decide(ctx context.Context, approvalID string, d approval.Decision) (*approval.Approval, error) {
 	stores := e.cfg.Stores
 	ap, err := stores.Approvals.Get(ctx, approvalID)
@@ -367,10 +371,10 @@ func (e *Engine) Decide(ctx context.Context, approvalID string, d approval.Decis
 	}
 	proj := e.projector(stores, ap.RootRunID, principal)
 	proj.Agent = ap.Agent
-	_, _ = proj.Emit(ctx, run.Event{Type: run.EventApprovalDecided, ApprovalID: ap.ID, ApprovalMode: string(ap.Mode), Approver: ap.Approver})
+	_, eventErr := emitFinal(ctx, proj, run.Event{Type: run.EventApprovalDecided, ApprovalID: ap.ID, ApprovalMode: string(ap.Mode), Approver: ap.Approver})
 
 	if ap.Mode != approval.ModeAsync || ap.Status != approval.StatusApproved {
-		return ap, nil
+		return ap, eventErr
 	}
 	owner, hook := e.find(ap.Agent)
 	if owner == nil {
@@ -380,10 +384,10 @@ func (e *Engine) Decide(ctx context.Context, approvalID string, d approval.Decis
 	if err != nil {
 		return ap, err
 	}
-	_, _ = proj.Emit(ctx, run.Event{Type: run.EventToolResult, ApprovalID: ap.ID, Approver: ap.Approver, ToolResult: &run.ToolResult{
+	_, err = emitFinal(ctx, proj, run.Event{Type: run.EventToolResult, ApprovalID: ap.ID, Approver: ap.Approver, ToolResult: &run.ToolResult{
 		ToolCallID: ap.ToolCallID, Name: ap.ToolName, Content: content, IsError: isErr,
 	}})
-	return ap, nil
+	return ap, errors.Join(eventErr, err)
 }
 
 // Cancel 取消运行。
@@ -438,6 +442,6 @@ func (e *Engine) cancelOnce(ctx context.Context, runID string) error {
 	clearSessionWaiting(ctx, stores.Sessions, r.SessionID, r.ID)
 	principal, _ := e.cfg.Codec.Decode(r.Principal)
 	own, total := checkpointUsage(r.Checkpoint)
-	_, _ = e.projector(stores, r.ID, principal).Emit(ctx, run.Event{Type: run.EventRunCancelled, Usage: own, TotalUsage: total})
-	return nil
+	_, err = emitFinal(ctx, e.projector(stores, r.ID, principal), run.Event{Type: run.EventRunCancelled, Usage: own, TotalUsage: total})
+	return err // 事件写不进去时运行仍已取消，返回 run.ErrEventStore
 }

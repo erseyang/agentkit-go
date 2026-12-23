@@ -1,6 +1,7 @@
 package run
 
 import (
+	"errors"
 	"time"
 
 	"go.qbxhub.com/agentkit-go/core/conversation"
@@ -73,7 +74,13 @@ const (
 	CodeSessionConflict = "session_conflict"
 	// CodeInterrupted 表示执行方失联，运行被标为中断。
 	CodeInterrupted = "interrupted"
+	// CodeEventStore 表示事件写不进事件流，运行被停止。
+	CodeEventStore = "event_store"
 )
+
+// ErrEventStore 表示事件无法写入事件流。执行中的运行遇到它会停止并标为 failed，
+// 而不是丢掉事件继续执行。
+var ErrEventStore = errors.New("run: event store write failed")
 
 // ToolResult 是一次工具调用的结果摘要。
 type ToolResult struct {

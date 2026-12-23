@@ -226,6 +226,8 @@ func (e *RunError) Is(target error) bool {
 		return target == conversation.ErrVersionConflict
 	case run.CodeInterrupted:
 		return target == run.ErrInterrupted
+	case run.CodeEventStore:
+		return target == run.ErrEventStore
 	}
 	return false
 }
@@ -234,6 +236,8 @@ func errorCode(err error) string {
 	switch {
 	case errors.Is(err, run.ErrInterrupted):
 		return run.CodeInterrupted
+	case errors.Is(err, run.ErrEventStore):
+		return run.CodeEventStore
 	case errors.Is(err, run.ErrBudgetExceeded):
 		return run.CodeBudgetExceeded
 	case errors.Is(err, context.Canceled):

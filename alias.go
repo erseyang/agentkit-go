@@ -243,6 +243,8 @@ var (
 	ErrRunNotLocal = engine.ErrRunNotLocal
 	// ErrRunInterrupted 表示执行方失联，运行被标为中断。
 	ErrRunInterrupted = run.ErrInterrupted
+	// ErrEventStore 表示事件写不进事件流，执行中的运行因此停止。
+	ErrEventStore = run.ErrEventStore
 	// ErrLeaseUnsupported 表示存储不支持租约。
 	ErrLeaseUnsupported = engine.ErrLeaseUnsupported
 	// ErrRunFinished 表示运行已结束。

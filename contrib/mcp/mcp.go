@@ -7,6 +7,8 @@
 //		Connect(ctx, &mcp.CommandTransport{Command: exec.Command("my-mcp-server")}, nil)
 //	tools, _ := agentmcp.Tools(ctx, session, agentmcp.Options{Prefix: "github_"})
 //	agent, _ := agentkit.New("assistant", agentkit.WithTools(tools...))
+//
+// Tools 固定使用传入的会话，断开后工具会一直失败。长期运行的服务请用 Connect，断线后自动重连。
 package mcp
 
 import (
@@ -35,11 +37,24 @@ type Options struct {
 }
 
 // Tools 列出会话中的全部工具（自动翻页）并转换为 agentkit 工具。
+// 工具固定使用该会话，不会重连；需要重连时用 Connect。
 func Tools(ctx context.Context, session *mcp.ClientSession, opts Options) ([]agentkit.Tool, error) {
 	if session == nil {
 		return nil, errors.New("mcp: session is nil")
 	}
-	var out []agentkit.Tool
+	list, err := listTools(ctx, session, opts)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]agentkit.Tool, len(list))
+	for i, t := range list {
+		out[i] = t
+	}
+	return out, nil
+}
+
+func listTools(ctx context.Context, session *mcp.ClientSession, opts Options) ([]*tool, error) {
+	var out []*tool
 	for t, err := range session.Tools(ctx, nil) {
 		if err != nil {
 			return nil, fmt.Errorf("mcp: list tools: %w", err)
@@ -58,7 +73,8 @@ func Tools(ctx context.Context, session *mcp.ClientSession, opts Options) ([]age
 
 type tool struct {
 	session *mcp.ClientSession
-	name    string // MCP 原始名称
+	conn    *Connection // 非空时调用经由它发送，session 只是创建时的会话
+	name    string      // MCP 原始名称
 	spec    agentkit.ToolSpec
 	kind    agentkit.ActionKind
 	trusted bool
@@ -106,14 +122,22 @@ func inferKind(t *mcp.Tool) agentkit.ActionKind {
 	}
 }
 
-func (t *tool) Spec() agentkit.ToolSpec     { return t.spec }
-func (t *tool) Kind() agentkit.ActionKind   { return t.kind }
-func (t *tool) MCPName() string             { return t.name }
+func (t *tool) Spec() agentkit.ToolSpec   { return t.spec }
+func (t *tool) Kind() agentkit.ActionKind { return t.kind }
+func (t *tool) MCPName() string           { return t.name }
+
+// Session 返回创建该工具的会话。经 Connect 取得的工具重连后，它可能已经失效。
 func (t *tool) Session() *mcp.ClientSession { return t.session }
 
 // Call 实现 agentkit.Tool。MCP 返回 isError 时作为工具错误交给模型。
 func (t *tool) Call(ctx context.Context, args json.RawMessage) (agentkit.ToolResponse, error) {
-	res, err := t.session.CallTool(ctx, &mcp.CallToolParams{Name: t.name, Arguments: args})
+	var res *mcp.CallToolResult
+	var err error
+	if t.conn != nil {
+		res, err = t.conn.call(ctx, t, args)
+	} else {
+		res, err = t.session.CallTool(ctx, &mcp.CallToolParams{Name: t.name, Arguments: args})
+	}
 	if err != nil {
 		return agentkit.ToolResponse{}, fmt.Errorf("mcp call %s: %w", t.name, err)
 	}
