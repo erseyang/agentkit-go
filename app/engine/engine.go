@@ -5,7 +5,9 @@
 //     改参复核、BeforeResume 钩子、TTL 过期），Cancel；
 //   - 会话：按 Turn 追加、乐观锁、存在挂起运行时拒绝新运行；
 //   - 子 Agent：SubAgentTool 把一个 Engine 挂成父 Agent 的工具，共享预算、身份与存储，
-//     子运行挂起时向父运行返回占位结果，父运行恢复时一并恢复。
+//     子运行挂起时向父运行返回占位结果，父运行恢复时一并恢复；
+//   - 租约（存储支持时）：执行期间定时续租，据此跨实例取消，并由 RecoverInterrupted
+//     把执行方失联的运行标为中断。
 //
 // 领域事件经 app/projection 统一投影到事件流、审计与观测。
 package engine
@@ -41,7 +43,7 @@ var (
 	ErrResumeConflict = errors.New("engine: run already claimed by another resumer")
 	// ErrSessionWaiting 表示会话上有挂起等待审批的运行，默认拒绝新运行。
 	ErrSessionWaiting = errors.New("engine: session has a run waiting for approval")
-	// ErrRunNotLocal 表示运行正在其他实例上执行，本实例无法取消。
+	// ErrRunNotLocal 表示运行正在其他实例上执行，且存储不支持跨实例取消。
 	ErrRunNotLocal = errors.New("engine: run is executing on another instance")
 	// ErrRunFinished 表示运行已结束。
 	ErrRunFinished = errors.New("engine: run already finished")
@@ -99,6 +101,8 @@ type Config struct {
 	RunTimeout time.Duration
 	// Heartbeat 是 Subscribe 空闲时的心跳间隔，默认 15 秒。
 	Heartbeat time.Duration
+	// Lease 控制执行期间的租约与跨实例取消的延迟。
+	Lease LeaseConfig
 	// AllowRunsWhileWaiting 允许会话在有挂起运行时继续发起新运行。
 	AllowRunsWhileWaiting bool
 }
@@ -133,6 +137,10 @@ func New(cfg Config) (*Engine, error) {
 	}
 	if cfg.Heartbeat <= 0 {
 		cfg.Heartbeat = defaultHeartbeat
+	}
+	var err error
+	if cfg.Lease, err = cfg.Lease.withDefaults(); err != nil {
+		return nil, err
 	}
 	return &Engine{cfg: cfg, name: cfg.Runner.Config().Name, active: map[string]*activeRun{}}, nil
 }
@@ -214,12 +222,16 @@ func (e *RunError) Is(target error) bool {
 		return target == context.DeadlineExceeded
 	case run.CodeSessionConflict:
 		return target == conversation.ErrVersionConflict
+	case run.CodeInterrupted:
+		return target == run.ErrInterrupted
 	}
 	return false
 }
 
 func errorCode(err error) string {
 	switch {
+	case errors.Is(err, run.ErrInterrupted):
+		return run.CodeInterrupted
 	case errors.Is(err, run.ErrBudgetExceeded):
 		return run.CodeBudgetExceeded
 	case errors.Is(err, context.Canceled):

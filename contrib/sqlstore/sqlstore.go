@@ -151,6 +151,16 @@ func (s *Store) writeOne(ctx context.Context, query string, args ...any) (n int6
 	return n, err
 }
 
+// writeRow 执行一条带 RETURNING 的写语句并读取返回的一行；没有命中时返回 sql.ErrNoRows。
+func (s *Store) writeRow(ctx context.Context, query string, args []any, dest ...any) error {
+	if s.dialect == Postgres {
+		return s.db.QueryRowContext(ctx, s.q(query), args...).Scan(dest...)
+	}
+	return s.write(ctx, func(tx *sql.Tx) error {
+		return tx.QueryRowContext(ctx, s.q(query), args...).Scan(dest...)
+	})
+}
+
 // exists 用于在 CAS 未命中时区分“不存在”与“版本冲突”。
 func (s *Store) exists(ctx context.Context, table, id string) (bool, error) {
 	var one int

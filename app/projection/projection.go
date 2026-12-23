@@ -23,6 +23,9 @@ type Projector struct {
 	Principal run.Principal // 写入审计的发起人
 	RunID     string        // 事件流 ID（根运行）
 	Agent     string
+	// Token 是执行方的租约令牌。非 0 时 Sink 必须实现 run.FencedEventSink；
+	// 失去租约后 Emit 返回 run.ErrLeaseLost，不写入也不投影。
+	Token int64
 	// OnAuditError 接收审计写入失败（审计不应阻断运行）；可选。
 	OnAuditError func(error)
 }
@@ -43,7 +46,13 @@ func (p *Projector) Emit(ctx context.Context, ev run.Event) (run.Event, error) {
 	ev.SchemaVersion = run.SchemaVersion
 	// Observer 与审计据 ctx 中的发起人按人统计；恢复或决策请求的 ctx 可能带的是审批人。
 	pctx := run.WithPrincipal(context.WithoutCancel(ctx), p.Principal)
-	stored, err := p.Sink.Append(pctx, ev)
+	var stored run.Event
+	var err error
+	if p.Token != 0 {
+		stored, err = p.Sink.(run.FencedEventSink).AppendFenced(pctx, ev, p.Token)
+	} else {
+		stored, err = p.Sink.Append(pctx, ev)
+	}
 	if err != nil {
 		return ev, err
 	}

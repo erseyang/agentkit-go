@@ -122,6 +122,15 @@ func WithRunTimeout(d time.Duration) Option { return func(o *options) { o.eng.Ru
 // WithHeartbeat 设置 Subscribe 的心跳间隔，默认 15 秒。
 func WithHeartbeat(d time.Duration) Option { return func(o *options) { o.eng.Heartbeat = d } }
 
+// WithLease 设置执行期间的租约，仅在存储支持时生效（内存存储与 contrib/sqlstore 均支持）。
+//
+// ttl 是有效期（默认 30 秒）：执行方失联超过它，运行才会被 RecoverInterrupted 视为中断。
+// interval 是续租间隔（默认 3 秒），也是跨实例取消的延迟上限；每个执行中的运行每隔 interval
+// 写一次存储。传 0 使用默认值；ttl 至少为 interval 的两倍。子 Agent 沿用主控的设置。
+func WithLease(ttl, interval time.Duration) Option {
+	return func(o *options) { o.eng.Lease = engine.LeaseConfig{TTL: ttl, Interval: interval} }
+}
+
 // WithSkills 挂载领域技能。目录（名称 + 描述）常驻系统提示，运行开始时锁定版本，
 // 模型通过内置 load_skill 工具按需读取正文。
 func WithSkills(p SkillProvider) Option { return func(o *options) { o.cfg.Skills = p } }
@@ -240,8 +249,21 @@ func (a *Agent) ResumeStream(ctx context.Context, runID string) iter.Seq2[Stream
 	return a.engine.ResumeStream(ctx, runID)
 }
 
-// Cancel 取消运行（本实例上执行中或挂起中的运行）。
+// Cancel 取消运行。本实例上执行中的运行立即中断，挂起中的直接取消；其他实例上执行中的运行
+// 由执行方在下一次续租时停止（见 WithLease），存储不支持租约时返回 ErrRunNotLocal。
+// 返回 nil 表示已取消或已发出请求，是否停止以事件流中的结束事件为准。
 func (a *Agent) Cancel(ctx context.Context, runID string) error { return a.engine.Cancel(ctx, runID) }
+
+// RecoverInterrupted 把执行方已失联（如进程崩溃）的运行标为 failed，错误代码为
+// interrupted（可用 errors.Is(err, ErrRunInterrupted) 判断），并写入结束事件、清除会话的等待标记，使会话可以继续使用。返回处理的
+// 运行 ID。不会自动重跑，因为工具可能已经执行过。
+//
+// 框架不会自动调用：请在启动时和运行期间定期调用（如每 30 秒）。它处理存储中的全部运行，
+// 不限于本 Agent 的，每组存储有一个调用者即可；多个实例同时调用也是安全的。
+// 存储不支持租约时返回 ErrLeaseUnsupported。
+func (a *Agent) RecoverInterrupted(ctx context.Context) ([]string, error) {
+	return a.engine.RecoverInterrupted(ctx)
+}
 
 // GetRun 读取运行记录。
 func (a *Agent) GetRun(ctx context.Context, runID string) (*RunRecord, error) {

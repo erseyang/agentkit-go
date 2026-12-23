@@ -116,32 +116,36 @@ func (e *Engine) prepareResume(ctx context.Context, stores Stores, runID string,
 		return nil, nil, ErrRunExpired
 	}
 
-	claimed, err := stores.Runs.ClaimForResume(ctx, r.ID, r.Version)
-	if errors.Is(err, run.ErrVersionConflict) {
-		return nil, nil, ErrResumeConflict
-	}
-	if err != nil {
-		return nil, nil, err
-	}
-
+	// 先准入再抢占：准入失败时运行仍是 waiting，稍后可重试；排队等待准入也不占用租约。
 	release := func() {}
 	if a := e.cfg.Admission; a != nil && parent == nil {
-		rel, err := a.Admit(ctx, principal)
-		if err != nil {
-			// 准入失败：退回 waiting，稍后可重试。
-			serr := updateRun(ctx, stores.Runs, claimed, func(r *run.Run) error { return r.Suspend(cp, time.Now()) })
-			return nil, nil, errors.Join(err, serr)
+		if release, err = a.Admit(ctx, principal); err != nil {
+			return nil, nil, err
 		}
-		release = rel
 	}
+	leaseCfg := e.cfg.Lease
+	if parent != nil {
+		leaseCfg = parent.leaseCfg
+	}
+	claimed, lease, err := claimRun(ctx, stores, r, leaseCfg)
+	if err != nil {
+		release()
+		if errors.Is(err, run.ErrVersionConflict) {
+			err = ErrResumeConflict
+		}
+		return nil, nil, err
+	}
+	proj.Token = lease.token()
 	x := &execution{e: e, stores: stores, run: claimed, principal: principal, proj: proj, release: release, hook: e.cfg.BeforeResume,
+		lease: lease, leaseCfg: leaseCfg, rootToken: lease.token(),
 		children: newUsageMeter(cp.ChildUsage)}
 	if parent != nil {
 		x.budget = parent.budget
 		x.refs = runner.RestoreRefs(parent.refs, cp)
 		x.chain = parent.chain
 		x.parentUsage, x.counted = parent.usage, cp.Usage.Add(cp.ChildUsage)
-		x.forward = e.forwarder(stores, claimed.RootID)
+		x.rootToken = parent.rootToken
+		x.forward = e.forwarder(stores, claimed.RootID, x.rootToken)
 		if x.hook == nil {
 			x.hook = parent.hook
 		}
@@ -378,8 +382,25 @@ func (e *Engine) Decide(ctx context.Context, approvalID string, d approval.Decis
 	return ap, nil
 }
 
-// Cancel 取消运行：本实例上执行中的运行被中断并置为 cancelled；挂起中的运行直接置为 cancelled。
+// Cancel 取消运行。
+//
+//   - 本实例上执行中的运行立即中断；挂起中的运行直接置为 cancelled；
+//   - 其他实例上执行中的运行（含子运行）：写入取消请求后返回，由执行方在下一次续租时发现
+//     并停止，最多延迟 LeaseConfig.Interval。存储不支持租约时返回 ErrRunNotLocal。
+//
+// 返回 nil 不代表运行已经停止，也可能恰好先完成；以事件流中的结束事件为准。执行方已失联的
+// 运行没有人响应取消，由 RecoverInterrupted 处理。
 func (e *Engine) Cancel(ctx context.Context, runID string) error {
+	var err error
+	for range 3 { // 状态可能在读取之后改变（挂起、恢复或完成）
+		if err = e.cancelOnce(ctx, runID); !errors.Is(err, run.ErrVersionConflict) {
+			return err
+		}
+	}
+	return err
+}
+
+func (e *Engine) cancelOnce(ctx context.Context, runID string) error {
 	e.mu.Lock()
 	a, ok := e.active[runID]
 	e.mu.Unlock()
@@ -396,7 +417,14 @@ func (e *Engine) Cancel(ctx context.Context, runID string) error {
 	case r.Status.Terminal():
 		return ErrRunFinished
 	case r.Status != run.StatusWaiting:
-		return ErrRunNotLocal
+		l := leaser(stores)
+		if l == nil {
+			return ErrRunNotLocal
+		}
+		if err := l.RequestCancel(ctx, runID); !errors.Is(err, run.ErrLeaseLost) {
+			return err
+		}
+		return ErrRunNotLocal // 由不支持租约的版本创建
 	}
 	if err := updateRun(ctx, stores.Runs, r, func(r *run.Run) error {
 		return r.TransitionTo(run.StatusCancelled, time.Now())

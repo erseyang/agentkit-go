@@ -27,7 +27,8 @@ type stream struct {
 	events  []Event
 	notify  chan struct{} // 有新事件时关闭并替换
 	last    time.Time
-	settled bool // 最后一条事件是终态
+	settled bool  // 最后一条事件是终态
+	fence   int64 // 见过的最大租约令牌
 }
 
 // NewMemoryEventSink 创建内存事件存储。
@@ -35,7 +36,7 @@ func NewMemoryEventSink() *MemoryEventSink {
 	return &MemoryEventSink{streams: map[string]*stream{}, now: time.Now}
 }
 
-var _ EventSink = (*MemoryEventSink)(nil)
+var _ FencedEventSink = (*MemoryEventSink)(nil)
 
 func (m *MemoryEventSink) get(runID string) *stream {
 	s, ok := m.streams[runID]
@@ -50,6 +51,22 @@ func (m *MemoryEventSink) get(runID string) *stream {
 func (m *MemoryEventSink) Append(_ context.Context, ev Event) (Event, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	return m.append(ev), nil
+}
+
+// AppendFenced 实现 FencedEventSink。
+func (m *MemoryEventSink) AppendFenced(_ context.Context, ev Event, token int64) (Event, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	s := m.get(ev.RunID)
+	if token < s.fence {
+		return ev, ErrLeaseLost
+	}
+	s.fence = token
+	return m.append(ev), nil
+}
+
+func (m *MemoryEventSink) append(ev Event) Event {
 	now := m.now()
 	m.sweep(now)
 	s := m.get(ev.RunID)
@@ -59,7 +76,7 @@ func (m *MemoryEventSink) Append(_ context.Context, ev Event) (Event, error) {
 	s.settled = ev.Type.Ends() && ev.Type != EventRunWaiting
 	close(s.notify)
 	s.notify = make(chan struct{})
-	return ev, nil
+	return ev
 }
 
 // Read 实现 EventSink。

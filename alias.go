@@ -109,12 +109,14 @@ type (
 	Observer            = port.Observer
 	Verdict             = port.Verdict
 	EventSink           = run.EventSink
+	FencedEventSink     = run.FencedEventSink
 	AuditLogger         = port.AuditLogger
 	AuditEntry          = port.AuditEntry
 	Redactor            = port.Redactor
 	PrincipalCodec      = port.PrincipalCodec
 	AdmissionController = port.AdmissionController
 	RunRepository       = run.Repository
+	LeaseRepository     = run.LeaseRepository
 	ApprovalRepository  = approval.Repository
 	SessionRepository   = conversation.SessionRepository
 )
@@ -233,6 +235,12 @@ var (
 	ErrSessionWaiting = engine.ErrSessionWaiting
 	// ErrSessionConflict 表示会话被并发写入（乐观锁冲突）。
 	ErrSessionConflict = conversation.ErrVersionConflict
+	// ErrRunNotLocal 表示运行正在其他实例上执行，且存储不支持跨实例取消。
+	ErrRunNotLocal = engine.ErrRunNotLocal
+	// ErrRunInterrupted 表示执行方失联，运行被标为中断。
+	ErrRunInterrupted = run.ErrInterrupted
+	// ErrLeaseUnsupported 表示存储不支持租约。
+	ErrLeaseUnsupported = engine.ErrLeaseUnsupported
 	// ErrRunFinished 表示运行已结束。
 	ErrRunFinished = engine.ErrRunFinished
 	// ErrInvalidModifiedArgs 表示审批人修改的参数不符合工具 Schema。

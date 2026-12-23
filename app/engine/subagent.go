@@ -72,12 +72,14 @@ func (t *subAgentTool) Call(ctx context.Context, args json.RawMessage) (capabili
 	if parent == nil {
 		// 不在 Engine 管理的运行中（如直接调用）：以子 Agent 自己的存储独立运行。
 		blob, _ := e.cfg.Codec.Encode(run.Principal{})
-		parent = &parentInfo{stores: e.cfg.Stores, blob: blob, budget: run.NewCallBudget(e.cfg.Runner.Config().Budget), refs: run.NewRefTable(nil), usage: newUsageMeter(conversation.Usage{})}
+		parent = &parentInfo{stores: e.cfg.Stores, blob: blob, budget: run.NewCallBudget(e.cfg.Runner.Config().Budget), refs: run.NewRefTable(nil), usage: newUsageMeter(conversation.Usage{}), leaseCfg: e.cfg.Lease}
 	}
 	x, err := e.newChild(ctx, parent)
 	if err != nil {
 		return capability.ToolResponse{}, err
 	}
+	ctx, stop := x.lease.hold(ctx)
+	defer stop()
 	x.emit(ctx, run.Event{Type: run.EventRunStarted})
 	out := x.execute(ctx, runner.Request{Messages: []conversation.Message{conversation.NewText(conversation.RoleUser, in.Task)}})
 	return x.toolResponse(ctx, out)
@@ -98,6 +100,8 @@ func (t *subAgentTool) ResumePending(ctx context.Context, p capability.Pending) 
 	case err != nil:
 		return capability.ToolResponse{}, err
 	}
+	ctx, stop := x.lease.hold(ctx)
+	defer stop()
 	return x.toolResponse(ctx, x.continueFrom(ctx, cp))
 }
 
@@ -112,20 +116,25 @@ func (e *Engine) newChild(ctx context.Context, parent *parentInfo) (*execution, 
 		ID: id, ParentID: parent.runID, RootID: root, AgentName: e.name,
 		Status: run.StatusRunning, Principal: parent.blob, CreatedAt: now, UpdatedAt: now,
 	}
-	if err := parent.stores.Runs.Create(ctx, r); err != nil {
+	lease, err := createRun(ctx, parent.stores, r, parent.leaseCfg)
+	if err != nil {
 		return nil, err
 	}
 	x := &execution{
 		e: e, stores: parent.stores, run: r, principal: parent.principal, budget: parent.budget, refs: parent.refs,
 		chain: parent.chain, proj: e.projector(parent.stores, id, parent.principal), release: func() {},
-		hook:     e.cfg.BeforeResume,
+		hook:  e.cfg.BeforeResume,
+		lease: lease, leaseCfg: parent.leaseCfg, rootToken: parent.rootToken,
 		children: newUsageMeter(conversation.Usage{}), parentUsage: parent.usage,
 	}
+	x.proj.Token = lease.token()
 	if x.hook == nil {
 		x.hook = parent.hook
 	}
 	if root != id {
-		x.forward = e.forwarder(parent.stores, root)
+		x.forward = e.forwarder(parent.stores, root, x.rootToken)
+	} else {
+		x.rootToken = lease.token()
 	}
 	return x, nil
 }
@@ -153,8 +162,8 @@ func (x *execution) toolResponse(ctx context.Context, out runner.Outcome) (capab
 }
 
 // forwarder 把子运行的审批事件写入根运行事件流（不重复审计与观测）。
-func (e *Engine) forwarder(stores Stores, rootID string) *projection.Projector {
-	return &projection.Projector{Sink: stores.Events, RunID: rootID, Agent: e.name}
+func (e *Engine) forwarder(stores Stores, rootID string, token int64) *projection.Projector {
+	return &projection.Projector{Sink: stores.Events, RunID: rootID, Agent: e.name, Token: token}
 }
 
 // find 在本 Engine 及其子 Agent 树中按名称查找 Engine，并返回对它生效的 BeforeResume

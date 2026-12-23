@@ -18,17 +18,20 @@ import (
 
 type runs struct{ s *Store }
 
-var _ run.Repository = runs{}
+var _ run.LeaseRepository = runs{}
 
-func (r runs) Create(ctx context.Context, v *run.Run) error {
+func (r runs) Create(ctx context.Context, v *run.Run) error { return r.create(ctx, v, 0, "0") }
+
+// create 保存新运行；leaseUntil 是 SQL 表达式。
+func (r runs) create(ctx context.Context, v *run.Run, token int64, leaseUntil string) error {
 	data, err := encode(v)
 	if err != nil {
 		return wrap("create run", err)
 	}
 	n, err := r.s.writeOne(ctx, `INSERT INTO {{prefix}}runs
-		(id, parent_id, root_id, session_id, agent_name, status, version, data, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (id) DO NOTHING`,
-		v.ID, v.ParentID, v.RootID, v.SessionID, v.AgentName, string(v.Status), v.Version, data, micros(v.CreatedAt), micros(v.UpdatedAt))
+		(id, parent_id, root_id, session_id, agent_name, status, version, data, created_at, updated_at, lease_token, lease_until)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, `+leaseUntil+`) ON CONFLICT (id) DO NOTHING`,
+		v.ID, v.ParentID, v.RootID, v.SessionID, v.AgentName, string(v.Status), v.Version, data, micros(v.CreatedAt), micros(v.UpdatedAt), token)
 	if err == nil && n == 0 {
 		return run.ErrAlreadyExists
 	}

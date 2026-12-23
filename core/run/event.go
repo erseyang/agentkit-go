@@ -69,6 +69,8 @@ const (
 	CodeCanceled        = "canceled"
 	CodeTimeout         = "timeout"
 	CodeSessionConflict = "session_conflict"
+	// CodeInterrupted 表示执行方失联，运行被标为中断。
+	CodeInterrupted = "interrupted"
 )
 
 // ToolResult 是一次工具调用的结果摘要。

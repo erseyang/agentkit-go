@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -88,6 +89,7 @@ const awkwardText = "引号'\" 反斜杠\\ 换行\n NUL\x00 表情😀 占位符
 func contractTime() time.Time { return time.Now().UTC() }
 
 // RunRepositoryContract 校验 run.Repository：副本语义、完整往返、乐观锁与恢复抢占。
+// 实现了 run.LeaseRepository 时一并校验租约（此时 Peer 也须实现）。
 type RunRepositoryContract struct {
 	Repo run.Repository
 	Peer run.Repository
@@ -200,6 +202,156 @@ func (c RunRepositoryContract) Run(t *testing.T) {
 		if got, _ := c.Repo.Get(ctx, r.ID); got.Status != run.StatusRunning || got.Version != 2 {
 			t.Errorf("stored = %s v%d", got.Status, got.Version)
 		}
+	})
+
+	if repo, ok := c.Repo.(run.LeaseRepository); ok {
+		t.Run("Lease", func(t *testing.T) { leaseContract(t, repo, c.Peer.(run.LeaseRepository), newRun, checkpoint) })
+	}
+}
+
+func leaseContract(t *testing.T, repo, peer run.LeaseRepository, newRun func() *run.Run, checkpoint func() *run.Checkpoint) {
+	const long, short = time.Minute, 20 * time.Millisecond
+	expired := func(t *testing.T, ctx context.Context, id string) bool {
+		t.Helper()
+		ids, err := peer.ExpiredLeases(ctx, 0)
+		must(t, err)
+		return slices.Contains(ids, id)
+	}
+	lapse := func() { time.Sleep(2 * short) }
+
+	t.Run("RenewAndCancel", func(t *testing.T) {
+		ctx, r := contractCtx(t), newRun()
+		wantErr(t, "cancel missing", repo.RequestCancel(ctx, r.ID), run.ErrNotFound)
+		l, err := repo.CreateWithLease(ctx, r, long)
+		must(t, err)
+		if l.RunID != r.ID || l.Token != 1 {
+			t.Errorf("lease = %+v", l)
+		}
+		_, err = peer.CreateWithLease(ctx, r, long)
+		wantErr(t, "create twice", err, run.ErrAlreadyExists)
+		if requested, err := repo.RenewLease(ctx, l, long); err != nil || requested {
+			t.Errorf("renew = %v, %v", requested, err)
+		}
+		must(t, peer.RequestCancel(ctx, r.ID))
+		for range 2 { // 请求一直有效，直到重新抢占
+			if requested, err := repo.RenewLease(ctx, l, long); err != nil || !requested {
+				t.Errorf("renew after cancel = %v, %v", requested, err)
+			}
+		}
+		_, err = repo.RenewLease(ctx, run.Lease{RunID: r.ID, Token: l.Token + 1}, long)
+		wantErr(t, "renew with a wrong token", err, run.ErrLeaseLost)
+
+		// 续租与取消不改变聚合：执行方仍能以原版本保存。
+		must(t, r.Suspend(checkpoint(), contractTime()))
+		must(t, repo.Save(ctx, r, 0))
+		if requested, err := repo.RenewLease(ctx, l, long); err != nil || !requested {
+			t.Errorf("Save must keep the lease: %v, %v", requested, err)
+		}
+		wantErr(t, "cancel a waiting run", peer.RequestCancel(ctx, r.ID), run.ErrVersionConflict)
+
+		_, _, err = repo.ClaimForResumeWithLease(ctx, r.ID, 0, long)
+		wantErr(t, "claim with a stale version", err, run.ErrVersionConflict)
+		var tokens atomic.Int64
+		wins := race(t, 8, run.ErrVersionConflict, func(i int) error {
+			got, l, err := []run.LeaseRepository{repo, peer}[i%2].ClaimForResumeWithLease(ctx, r.ID, 1, long)
+			if err == nil {
+				tokens.Store(l.Token)
+				if got.Status != run.StatusRunning || got.Version != 2 || got.Checkpoint == nil {
+					t.Errorf("claimed = %+v", got)
+				}
+			}
+			return err
+		})
+		if wins != 1 || tokens.Load() != 2 {
+			t.Errorf("%d claims, token %d", wins, tokens.Load())
+		}
+		_, err = repo.RenewLease(ctx, l, long)
+		wantErr(t, "renew after another claim", err, run.ErrLeaseLost)
+		if requested, err := peer.RenewLease(ctx, run.Lease{RunID: r.ID, Token: 2}, long); err != nil || requested {
+			t.Errorf("claim must clear the cancel request: %v, %v", requested, err)
+		}
+	})
+
+	t.Run("TakeOver", func(t *testing.T) {
+		ctx, r := contractCtx(t), newRun()
+		l, err := repo.CreateWithLease(ctx, r, long)
+		must(t, err)
+		_, _, err = peer.TakeOverLease(ctx, r.ID, long)
+		wantErr(t, "take over a live lease", err, run.ErrLeaseLost)
+		_, _, err = peer.TakeOverLease(ctx, contractID("none"), long)
+		wantErr(t, "take over a missing run", err, run.ErrLeaseLost)
+		_, err = repo.RenewLease(ctx, l, short)
+		must(t, err)
+		lapse()
+		if !expired(t, ctx, r.ID) {
+			t.Fatal("expired lease is not listed")
+		}
+		_, err = repo.RenewLease(ctx, l, short) // 尚未被接管，可以续上
+		must(t, err)
+		lapse()
+
+		var token atomic.Int64
+		wins := race(t, 8, run.ErrLeaseLost, func(i int) error {
+			got, l, err := []run.LeaseRepository{repo, peer}[i%2].TakeOverLease(ctx, r.ID, long)
+			if err == nil {
+				token.Store(l.Token)
+				if got.Version != 1 || got.Status != run.StatusRunning {
+					t.Errorf("taken over = %+v", got)
+				}
+			}
+			return err
+		})
+		if wins != 1 || token.Load() != 2 || expired(t, ctx, r.ID) {
+			t.Errorf("%d take-overs, token %d", wins, token.Load())
+		}
+		_, err = repo.RenewLease(ctx, l, long)
+		wantErr(t, "old holder renews", err, run.ErrLeaseLost)
+		old := *r
+		must(t, old.TransitionTo(run.StatusCompleted, contractTime()))
+		wantErr(t, "old holder saves", repo.Save(ctx, &old, 0), run.ErrVersionConflict)
+		got, err := repo.Get(ctx, r.ID)
+		must(t, err)
+		must(t, got.TransitionTo(run.StatusFailed, contractTime()))
+		must(t, peer.Save(ctx, got, 1))
+	})
+
+	t.Run("OnlyExecutingRunsExpire", func(t *testing.T) {
+		ctx := contractCtx(t)
+		plain := newRun()
+		must(t, repo.Create(ctx, plain))
+		wantErr(t, "cancel without a lease", repo.RequestCancel(ctx, plain.ID), run.ErrLeaseLost)
+		waiting, partial := newRun(), newRun()
+		for _, r := range []*run.Run{waiting, partial} {
+			_, err := repo.CreateWithLease(ctx, r, short)
+			must(t, err)
+		}
+		must(t, waiting.Suspend(checkpoint(), contractTime()))
+		must(t, repo.Save(ctx, waiting, 0))
+		must(t, partial.TransitionTo(run.StatusPartiallyWaiting, contractTime()))
+		must(t, repo.Save(ctx, partial, 0))
+		lapse()
+		if expired(t, ctx, plain.ID) || expired(t, ctx, waiting.ID) || !expired(t, ctx, partial.ID) {
+			t.Error("only executing runs with a lease can expire")
+		}
+		_, _, err := repo.TakeOverLease(ctx, waiting.ID, long)
+		wantErr(t, "take over a waiting run", err, run.ErrLeaseLost)
+		if ids, err := repo.ExpiredLeases(ctx, 1); err != nil || len(ids) != 1 {
+			t.Errorf("limit 1: %v, %v", ids, err)
+		}
+		got, _, err := repo.TakeOverLease(ctx, partial.ID, long)
+		must(t, err)
+		must(t, got.TransitionTo(run.StatusFailed, contractTime()))
+		must(t, repo.Save(ctx, got, got.Version-1))
+	})
+
+	t.Run("ListByRoot", func(t *testing.T) {
+		ctx, root, child := contractCtx(t), newRun(), newRun()
+		child.RootID, child.ParentID, child.CreatedAt = root.ID, root.ID, root.CreatedAt.Add(time.Second)
+		must(t, repo.Create(ctx, child))
+		must(t, repo.Create(ctx, root))
+		got, err := peer.ListByRoot(ctx, root.ID)
+		must(t, err)
+		sameJSON(t, "runs of the tree", got, []*run.Run{root, child})
 	})
 }
 
@@ -369,6 +521,7 @@ func (c SessionRepositoryContract) Run(t *testing.T) {
 }
 
 // EventSinkContract 校验 run.EventSink：序号连续、并发写入、续读与等待唤醒。
+// 实现了 run.FencedEventSink 时一并校验拒绝旧令牌（此时 Peer 也须实现）。
 type EventSinkContract struct {
 	Sink run.EventSink
 	Peer run.EventSink
@@ -466,6 +619,36 @@ func (c EventSinkContract) Run(t *testing.T) {
 		}
 		wg.Wait()
 	})
+
+	if sink, ok := c.Sink.(run.FencedEventSink); ok {
+		peer := c.Peer.(run.FencedEventSink)
+		t.Run("Fence", func(t *testing.T) {
+			ctx, id := contractCtx(t), contractID("events")
+			ev := run.Event{RunID: id, Type: run.EventStepCompleted}
+			for i, tt := range []struct {
+				sink  run.FencedEventSink
+				token int64
+				ok    bool
+			}{{sink, 1, true}, {sink, 1, true}, {peer, 2, true}, {sink, 1, false}, {sink, 0, true}, {sink, 1, false}, {sink, 2, true}} {
+				var err error
+				if tt.token == 0 { // 不带令牌的写入始终允许，也不影响已有的令牌
+					_, err = tt.sink.Append(ctx, ev)
+				} else {
+					_, err = tt.sink.AppendFenced(ctx, ev, tt.token)
+				}
+				if tt.ok {
+					must(t, err)
+				} else {
+					wantErr(t, fmt.Sprintf("write %d with token %d", i, tt.token), err, run.ErrLeaseLost)
+				}
+			}
+			evs, err := peer.Read(ctx, id, 0, 0)
+			must(t, err)
+			if len(evs) != 5 || evs[4].Seq != 5 {
+				t.Errorf("rejected writes must not use a sequence number: %+v", evs)
+			}
+		})
+	}
 
 	t.Run("Wait", func(t *testing.T) {
 		ctx, id := contractCtx(t), contractID("events")

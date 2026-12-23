@@ -60,7 +60,7 @@ func TestMergeDeltas(t *testing.T) {
 func TestMergeDeltasWindow(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	inner := NewMemoryEventSink()
-	sink := MergeDeltas(inner, 20*time.Millisecond).(*mergingSink)
+	sink := MergeDeltas(inner, 20*time.Millisecond).(*fencedMergingSink)
 	for _, d := range []string{"a", "b"} {
 		_, _ = sink.Append(ctx, Event{RunID: "r", Type: EventTextDelta, Delta: d})
 	}

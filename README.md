@@ -74,7 +74,7 @@ for _, m := range migrations { // 按版本升序；已发布的版本不会再�
 
 | 表（默认前缀 `agentkit_`） | 内容 |
 | :--- | :--- |
-| `runs` | 运行状态，挂起时含恢复所需的完整快照 |
+| `runs` | 运行状态与租约，挂起时含恢复所需的完整快照 |
 | `approvals` | 审批单与执行结果 |
 | `sessions` / `session_turns` | 会话头 / 每轮一行，只追加 |
 | `event_streams` / `events` | 每个运行的事件序号 / 事件内容 |
@@ -134,7 +134,35 @@ case errors.Is(err, agentkit.ErrResumeConflict), errors.Is(err, agentkit.ErrRunN
 
 多个进程同时恢复同一运行时，只有一个会成功。
 
-**4. 定期清理。** 流式增量占事件的绝大部分，运行结束后通常不再需要：
+**4. 跨实例取消与中断恢复。** 执行中的运行持有租约并定时续租，内存存储与 `contrib/sqlstore` 都支持：
+
+```go
+ag, err := agentkit.New("support",
+	agentkit.WithStores(store.Stores),
+	agentkit.WithLease(30*time.Second, 3*time.Second), // 有效期与续租间隔，此处为默认值
+)
+
+// 取消任何实例上的运行。执行方在下一次续租时停止，最多延迟一个续租间隔
+err = ag.Cancel(ctx, runID)
+
+// 启动时与运行期间定期调用：把执行方已失联（如进程崩溃）的运行标为中断
+go func() {
+	for range time.Tick(30 * time.Second) {
+		ids, err := ag.RecoverInterrupted(ctx)
+		log.Println("interrupted runs:", ids, err)
+	}
+}()
+```
+
+- `Cancel` 返回 `nil` 表示已取消或已发出请求；是否停止以事件流中的结束事件为准，运行也可能恰好先完成。
+- `RecoverInterrupted` 把租约过期的运行标为 `failed`，写入 `Code` 为 `interrupted` 的 `run_failed` 事件（`errors.Is(err, agentkit.ErrRunInterrupted)`），并清除会话的等待标记，使会话可以继续使用。用量按事件流中已有的 `model_call` 汇总。
+- **不会自动重跑**，因为工具可能已经执行过。是否重试由调用方决定。
+- 它处理存储中的全部运行，不限于调用它的 `Agent`；事件只发给该 `Agent` 的 `Observer`。多个实例同时调用是安全的。
+- 失去租约的执行方会停止，之后不能再改变运行状态、写入事件或追加会话。已经在执行的工具无法撤回，有副作用的工具请自行保证幂等。
+- 每个执行中的运行（含子运行）每个续租间隔写一次库。缩短间隔能更快取消，但会增加写入。
+- 从不支持租约的版本升级时，先执行第 2 版建表语句再部署。旧版本创建的、仍在执行中的运行没有租约，不会被识别为中断。
+
+**5. 定期清理。** 流式增量占事件的绝大部分，运行结束后通常不再需要：
 
 ```go
 deleted, err := store.PruneDeltas(ctx, time.Now().AddDate(0, 0, -7)) // 7 天前结束的运行
@@ -145,11 +173,11 @@ deleted, err := store.PruneDeltas(ctx, time.Now().AddDate(0, 0, -7)) // 7 天前
 **故障行为与限制**
 
 - 保存运行状态失败时会在约 1 秒内重试 3 次。挂起状态仍存不下来时，运行以 `run_failed` 结束，不会报告等待审批；此前创建的审批单仍为待审批，但运行无法再恢复，展示审批列表时请同时检查运行状态。
-- 运行已完成而状态存不下来时，调用方照常收到完整回复，但库中状态会停留在执行中。
-- 进程在执行中途崩溃的运行不会自动恢复，状态停留在执行中，`PruneDeltas` 也不会清理它。只有挂起等待审批的运行可以恢复。
-- `Cancel` 能取消任意进程上挂起的运行；执行中的运行只能由正在执行它的进程取消，否则返回错误（`app/engine` 包的 `ErrRunNotLocal`）。
+- 运行已完成而状态存不下来时，调用方照常收到完整回复，但库中状态会停留在执行中，之后会被 `RecoverInterrupted` 标为中断。
+- 进程在执行中途崩溃的运行停留在执行中，直到调用 `RecoverInterrupted` 标为中断；`PruneDeltas` 在此之前不会清理它。只有挂起等待审批的运行可以恢复执行。
+- 存储不支持租约时，`Cancel` 对其他实例上执行中的运行返回 `ErrRunNotLocal`，`RecoverInterrupted` 返回 `ErrLeaseUnsupported`。
 
-**自行实现存储**（如 MySQL、Redis）：实现 `agentkit.Stores` 中的四个接口，并用 `agenttest` 的契约测试校验。`Peer` 传入连接同一份数据的第二个实例，用于模拟另一个进程：
+**自行实现存储**（如 MySQL、Redis）：实现 `agentkit.Stores` 中的四个接口，并用 `agenttest` 的契约测试校验。`Peer` 传入连接同一份数据的第二个实例，用于模拟另一个进程。要支持跨实例取消与中断恢复，`Runs` 与 `Events` 还需分别实现可选接口 `LeaseRepository` 与 `FencedEventSink`，契约测试会自动一并校验：
 
 ```go
 func TestMyStore(t *testing.T) {
@@ -327,7 +355,7 @@ aligned := speech.AlignSpeakers(sess.Transcript(), segs)
 
 | 模块 | 说明 | 第三方依赖 |
 | :--- | :--- | :--- |
-| `contrib/sqlstore` | PostgreSQL / SQLite 持久化存储：运行、审批、会话与事件流的完整 `Stores`，乐观锁与恢复抢占、连续事件序号、跨进程续读、带版本号的建表语句、增量事件清理，用法见[持久化存储](#持久化存储) | 无（驱动由调用方注册；测试用 `modernc.org/sqlite` 与 `pgx`） |
+| `contrib/sqlstore` | PostgreSQL / SQLite 持久化存储：运行、审批、会话与事件流的完整 `Stores`，乐观锁与恢复抢占、租约与跨实例取消、连续事件序号、跨进程续读、带版本号的建表语句、增量事件清理，用法见[持久化存储](#持久化存储) | 无（驱动由调用方注册；测试用 `modernc.org/sqlite` 与 `pgx`） |
 | `contrib/pgvector` | PostgreSQL + pgvector 向量存储：`CreateSchema`（表、jsonb GIN 与 HNSW 余弦索引）、批量 upsert、元数据过滤、`EfSearch` / `IterativeScan` 应对过滤后结果不足 | 无（驱动由调用方注册；集成测试用 `pgx`） |
 | `contrib/qdrant` | Qdrant 向量存储（REST，Query API，1.10+）：`EnsureCollection`、`CreateMetadataIndex`、确定性 UUID 点 ID、payload 过滤 | 无 |
 | `contrib/sqltool` | 只读多方言 SQL 工具（MySQL / PostgreSQL / SQLite）：只读事务、`BasicGuard` 词法守卫（按所有方言的字符串解释分别检查）、强制 `LIMIT`、超时、单元格截断、`OnTx` 租户钩子、大结果集 `Exporter` | 无（驱动由调用方注册；测试用 `modernc.org/sqlite`） |
@@ -352,7 +380,7 @@ contrib 模块依赖已发布的根模块版本；用到未发布功能的模块
 | M4 生态与质量 | 已完成：`contrib/speech/openai`（与 `qwen` 共用 `TranscriberContract` 契约测试集）、`contrib/sqltool`、`contrib/otel`、`contrib/mcp`、`contrib/sandbox`、`contrib/eval`，`agenttest` 录制回放；待办：发布 `v1.0.0` |
 | RAG 知识检索 | 已完成（设计文档外新增）：`core/knowledge`、`Embedder` 端口与 OpenAI 兼容实现、`app/rag`、`knowledge_search` 工具与自动检索、按发起人过滤、引用事件与审计、压缩折叠；`contrib/pgvector`、`contrib/qdrant`（与内存实现共用 `VectorStoreContract`） |
 | 多厂商模型 | 已完成（设计文档外新增）：`adapter/anthropic`、`adapter/gemini`（含向量化）、统一错误 `ProviderError`、`LLMContract` 契约测试集；真实接口验证见 `make integration` |
-| 持久化存储 | 已完成（设计文档外新增）：`contrib/sqlstore`、增量事件合并 `WithDeltaMerging`、四个仓储的契约测试集；待办：在真实 PostgreSQL 上验证 |
+| 持久化存储 | 已完成（设计文档外新增）：`contrib/sqlstore`、增量事件合并 `WithDeltaMerging`、跨实例取消与中断恢复（`WithLease` / `RecoverInterrupted`）、四个仓储的契约测试集；待办：在真实 PostgreSQL 上验证 |
 | M5 实时语音对话 | 待开发 |
 
 ## 开发

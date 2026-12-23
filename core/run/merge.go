@@ -18,7 +18,19 @@ func MergeDeltas(sink EventSink, window time.Duration) EventSink {
 	if window <= 0 {
 		return sink
 	}
-	return &mergingSink{EventSink: sink, window: window, runs: map[string]*mergeBuffer{}}
+	m := &mergingSink{EventSink: sink, window: window, runs: map[string]*mergeBuffer{}}
+	if _, ok := sink.(FencedEventSink); ok {
+		return &fencedMergingSink{m}
+	}
+	return m
+}
+
+// fencedMergingSink 在底层支持时保留 FencedEventSink 能力。
+type fencedMergingSink struct{ *mergingSink }
+
+// AppendFenced 实现 FencedEventSink。增量被缓冲时不检查令牌，写出时才检查。
+func (m *fencedMergingSink) AppendFenced(ctx context.Context, ev Event, token int64) (Event, error) {
+	return m.append(ctx, ev, token)
 }
 
 type mergingSink struct {
@@ -35,6 +47,7 @@ type mergeBuffer struct {
 
 	mu      sync.Mutex
 	pending *Event // 不含 Delta，正文在 text 中
+	token   int64  // pending 的租约令牌，0 表示不带令牌
 	text    strings.Builder
 	ctx     context.Context
 	batch   uint64 // 每次写出后递增，让过期的计时器失效
@@ -62,6 +75,18 @@ func (m *mergingSink) release(runID string, b *mergeBuffer) {
 
 // Append 实现 EventSink。
 func (m *mergingSink) Append(ctx context.Context, ev Event) (Event, error) {
+	return m.append(ctx, ev, 0)
+}
+
+// write 写入底层；token 非 0 时底层一定实现了 FencedEventSink。
+func (m *mergingSink) write(ctx context.Context, ev Event, token int64) (Event, error) {
+	if token != 0 {
+		return m.EventSink.(FencedEventSink).AppendFenced(ctx, ev, token)
+	}
+	return m.EventSink.Append(ctx, ev)
+}
+
+func (m *mergingSink) append(ctx context.Context, ev Event, token int64) (Event, error) {
 	b := m.acquire(ev.RunID)
 	defer m.release(ev.RunID, b)
 	b.mu.Lock()
@@ -69,16 +94,16 @@ func (m *mergingSink) Append(ctx context.Context, ev Event) (Event, error) {
 
 	if ev.Type != EventTextDelta && ev.Type != EventReasoningDelta {
 		m.flush(b)
-		return m.EventSink.Append(ctx, ev)
+		return m.write(ctx, ev, token)
 	}
-	if p := b.pending; p != nil && (p.Type != ev.Type || p.Agent != ev.Agent || p.Step != ev.Step) {
+	if p := b.pending; p != nil && (p.Type != ev.Type || p.Agent != ev.Agent || p.Step != ev.Step || b.token != token) {
 		m.flush(b)
 	}
 	b.text.WriteString(ev.Delta)
 	if b.pending == nil {
 		first := ev
 		first.Delta = ""
-		b.pending, b.ctx = &first, context.WithoutCancel(ctx)
+		b.pending, b.token, b.ctx = &first, token, context.WithoutCancel(ctx)
 		batch := b.batch
 		m.acquire(ev.RunID) // 计时器持有引用，直到触发
 		time.AfterFunc(m.window, func() {
@@ -104,5 +129,5 @@ func (m *mergingSink) flush(b *mergeBuffer) {
 	b.pending = nil
 	b.text.Reset()
 	b.batch++
-	_, _ = m.EventSink.Append(b.ctx, ev)
+	_, _ = m.write(b.ctx, ev, b.token)
 }

@@ -82,6 +82,7 @@ func testStore(t *testing.T, open opener) {
 	t.Run("PruneDeltas", func(t *testing.T) { testPrune(t, open) })
 	t.Run("WakeLatency", func(t *testing.T) { testWake(t, open) })
 	t.Run("ResumeAfterRestart", func(t *testing.T) { testRestart(t, open) })
+	t.Run("Lease", func(t *testing.T) { testLease(t, open) })
 	t.Run("FollowFromOtherProcess", func(t *testing.T) { testFollow(t, open) })
 }
 
@@ -406,7 +407,7 @@ func TestMigrations(t *testing.T) {
 			if m.Version != i+1 || m.Name == "" || len(m.Statements) == 0 {
 				t.Errorf("%s: migration %+v", d, m)
 			}
-			if sql := m.SQL(); strings.Contains(sql, "{{") || !strings.Contains(sql, "CREATE TABLE agentkit_runs (") || !strings.HasSuffix(sql, ";\n") {
+			if sql := m.SQL(); strings.Contains(sql, "{{") || i == 0 && !strings.Contains(sql, "CREATE TABLE agentkit_runs (") || !strings.HasSuffix(sql, ";\n") {
 				t.Errorf("%s: sql = %s", d, sql)
 			}
 		}
