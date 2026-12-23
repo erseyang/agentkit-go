@@ -170,8 +170,35 @@ deleted, err := store.PruneDeltas(ctx, time.Now().AddDate(0, 0, -7)) // 7 天前
 
 其他事件与完整回复都保留；清理后事件序号会有间隔，不影响续读。分小批删除，可随时取消、多进程同时执行。其余数据的保留期限与备份由调用方决定。
 
+**6. Redis 事件流（可选）。** `contrib/redisstream` 把事件流放到 Redis Stream，运行、审批与会话仍在数据库中。适合跨实例订阅较多，或流式增量给数据库带来写入压力时使用：
+
+```go
+sink, err := redisstream.New(rdb, redisstream.Config{}) // rdb 是 go-redis 客户端，由调用方管理
+if err != nil {
+	return err
+}
+defer sink.Close()
+
+stores := store.Stores // contrib/sqlstore
+stores.Events = sink
+ag, err := agentkit.New("support", agentkit.WithStores(stores), agentkit.WithDeltaMerging(100*time.Millisecond))
+```
+
+| 配置 | 默认值 | 说明 |
+| :--- | :--- | :--- |
+| `Config.Prefix` | `agentkit:` | 键与通知频道的前缀，共用数据的实例必须一致 |
+| `Config.Retention` | 24h | 运行结束后事件的保留时长，由 Redis 自动清理；执行中与等待审批的运行不过期 |
+| `Config.PollInterval` | 1s | 唤醒通知丢失时的兜底检查间隔；正常情况下任一实例写入都立即唤醒 |
+
+- Redis 需要 6.2 以上，并设置 `maxmemory-policy noeviction`，建议开启 AOF。每个 `Sink` 只占用一个订阅连接，与订阅者数量无关。
+- 执行中的运行发现此前的事件已丢失（被淘汰、清空或故障切换后回退）时返回 `redisstream.ErrEventsLost`，运行停止。
+- 运行结束并超过 `Retention` 后，事件全部删除，不能再续读；完整回复仍可从 `GetRun` 取得。
+- 切换事件流之前，先让执行中与等待审批的运行结束：旧事件不会迁移，挂起的运行无法在新事件流上恢复。
+
 **故障行为与限制**
 
+- **事件写不进去时运行会停止**，标为 `failed`（`errors.Is(err, agentkit.ErrEventStore)`，`Code` 为 `event_store`），不会丢掉事件继续执行，也不追加会话。已经执行过的工具不会撤回。结束事件会在约 1 秒内重试 3 次。
+- `Decide` 与 `Cancel` 返回 `ErrEventStore` 时，决策或取消本身已经生效，只是对应的事件没有写入。
 - 保存运行状态失败时会在约 1 秒内重试 3 次。挂起状态仍存不下来时，运行以 `run_failed` 结束，不会报告等待审批；此前创建的审批单仍为待审批，但运行无法再恢复，展示审批列表时请同时检查运行状态。
 - 运行已完成而状态存不下来时，调用方照常收到完整回复，但库中状态会停留在执行中，之后会被 `RecoverInterrupted` 标为中断。
 - 进程在执行中途崩溃的运行停留在执行中，直到调用 `RecoverInterrupted` 标为中断；`PruneDeltas` 在此之前不会清理它。只有挂起等待审批的运行可以恢复执行。
@@ -416,6 +443,7 @@ aligned := speech.AlignSpeakers(sess.Transcript(), segs)
 | `contrib/qdrant` | Qdrant 向量存储（REST，Query API，1.10+）：`EnsureCollection`、`CreateMetadataIndex`、确定性 UUID 点 ID、payload 过滤 | 无 |
 | `contrib/sqltool` | 只读多方言 SQL 工具（MySQL / PostgreSQL / SQLite）：只读事务、`BasicGuard` 词法守卫（按所有方言的字符串解释分别检查）、强制 `LIMIT`、超时、单元格截断、`OnTx` 租户钩子、大结果集 `Exporter` | 无（驱动由调用方注册；测试用 `modernc.org/sqlite`） |
 | `contrib/otel` | OpenTelemetry `gen_ai.*` 链路（审批恢复以 Span Link 关联、子 Agent 嵌套在父工具 span 下）与指标（时长、步数、Token 含缓存、TTFT、工具时长、审批、压缩），默认不采集原文 | `go.opentelemetry.io/otel` |
+| `contrib/redisstream` | Redis Stream 事件流：连续事件序号、租约令牌校验、多实例即时唤醒、过期清理，用法见[持久化存储](#持久化存储) | `github.com/redis/go-redis/v9`（测试用 `miniredis`） |
 | `contrib/mcp` | 把 MCP 服务端工具桥接为 agentkit 工具：按注解推断读 / 写 / 破坏性，走本地 Schema 校验、风控与审批，结果默认不可信；`Connect` 支持断线重连，见 [MCP 工具与断线重连](#mcp-工具与断线重连) | `github.com/modelcontextprotocol/go-sdk` |
 | `contrib/sandbox` | 远程 Python 沙箱客户端与工具：同一运行复用沙箱会话，挂起等待审批时快照并释放、恢复后还原 | 无 |
 | `contrib/speech/qwen` | 百炼语音识别：`Realtime`（Paraformer 实时 WebSocket 协议）实现 `Transcriber`，`Batch`（录音文件异步任务，说话人分离）实现 `BatchTranscriber` | `github.com/coder/websocket` |

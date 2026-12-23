@@ -40,8 +40,10 @@ type execution struct {
 	forward   *projection.Projector // 子运行：把审批、引用与可选的进度事件转发到根运行事件流
 	progress  bool                  // 是否转发进度事件，调用树共用根运行的配置
 	release   func()
-	err       error            // 失败原因（Stream 用来返回原始错误）
-	hook      BeforeResumeFunc // 本 Agent 的 BeforeResume，未设置时沿用父 Agent 的
+	abort     context.CancelCauseFunc // 停止执行，hold 之后有效
+	eventErr  error                   // 首个写入失败的事件错误：运行必须以失败结束
+	err       error                   // 失败原因（Stream 用来返回原始错误）
+	hook      BeforeResumeFunc        // 本 Agent 的 BeforeResume，未设置时沿用父 Agent 的
 
 	lease     *keeper     // 本运行的租约；存储不支持时为 nil
 	leaseCfg  LeaseConfig // 调用树共用根运行的配置
@@ -80,15 +82,60 @@ func parentFrom(ctx context.Context) *parentInfo {
 	return p
 }
 
+// hold 开始持有租约，返回执行应使用的 ctx。结束后必须调用 stop。
+func (x *execution) hold(ctx context.Context) (_ context.Context, stop func()) {
+	ctx, cancel := context.WithCancelCause(ctx)
+	x.abort = cancel
+	ctx, release := x.lease.hold(ctx)
+	return ctx, func() {
+		release()
+		cancel(nil)
+	}
+}
+
+// eventFailed 记录事件写入失败并停止执行：不能丢掉事件后继续。
+func (x *execution) eventFailed(err error) {
+	if x.eventErr == nil {
+		x.eventErr = fmt.Errorf("%w: %w", run.ErrEventStore, err)
+	}
+	if x.abort != nil {
+		x.abort(x.eventErr)
+	}
+}
+
+// emitFinal 写入状态已保存、无法再撤回的事件，失败时短暂重试。
+func emitFinal(ctx context.Context, p *projection.Projector, ev run.Event) (run.Event, error) {
+	for i := 0; ; i++ {
+		stored, err := p.Emit(ctx, ev)
+		if err == nil || errors.Is(err, run.ErrLeaseLost) {
+			return stored, err
+		}
+		if i == len(saveRetryDelays) {
+			return stored, fmt.Errorf("%w: %w", run.ErrEventStore, err)
+		}
+		time.Sleep(saveRetryDelays[i])
+	}
+}
+
 func (x *execution) emit(ctx context.Context, ev run.Event) run.Event {
-	stored, err := x.proj.Emit(ctx, ev)
+	write := x.proj.Emit
+	if ev.Type.Ends() {
+		write = func(ctx context.Context, ev run.Event) (run.Event, error) { return emitFinal(ctx, x.proj, ev) }
+	}
+	stored, err := write(ctx, ev)
 	if errors.Is(err, run.ErrLeaseLost) {
 		x.lease.lose()
 		return stored
 	}
+	if err != nil {
+		x.eventFailed(err)
+		return stored
+	}
 	if x.forward != nil && x.forwards(ev) {
 		ev.ChildRunID = x.run.ID
-		_, _ = x.forward.Emit(ctx, ev)
+		if _, err := x.forward.Emit(ctx, ev); err != nil && !errors.Is(err, run.ErrLeaseLost) {
+			x.eventFailed(fmt.Errorf("forward to root run: %w", err))
+		}
 	}
 	return stored
 }
@@ -248,7 +295,7 @@ func (e *Engine) launch(ctx context.Context, cancel context.CancelFunc, x *execu
 			}
 			e.mu.Unlock()
 		}()
-		ctx, stop := x.lease.hold(ctx)
+		ctx, stop := x.hold(ctx)
 		defer stop()
 		body(ctx)
 	}()
@@ -423,6 +470,8 @@ func (x *execution) finish(ctx context.Context, out runner.Outcome) runner.Outco
 		return x.lostOutcome(out)
 	case !held && out.Status != run.StatusFailed, interrupted && errors.Is(out.Err, context.Canceled):
 		out.Status, out.Err = run.StatusFailed, run.ErrInterrupted
+	case x.eventErr != nil && (out.Status != run.StatusFailed || errors.Is(out.Err, context.Canceled)):
+		out.Status, out.Err = run.StatusFailed, x.eventErr
 	}
 	if out.Status == run.StatusCompleted {
 		if err := x.appendTurn(ctx, out); err != nil {
