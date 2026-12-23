@@ -334,6 +334,33 @@ search := agentkit.NewTool("web_search", "联网搜索", func(ctx context.Contex
 - 主控设置 `agentkit.WithSubAgentProgress()` 后，还会转发子 Agent 的开始、恢复、工具调用、工具结果与单步完成事件，默认关闭。文本增量、用量与结束事件不转发，需要时用 `ChildRunID` 调用 `Subscribe`。
 - Async 审批的工具在批准后单独执行，结果不交给模型，其引用只列在结果文本中，不编号，也不进入引用表。
 
+### MCP 工具与断线重连
+
+`contrib/mcp` 把 MCP 服务端的工具接入 Agent。`agentmcp.Tools` 固定使用传入的会话，断开后工具会一直失败；长期运行的服务请用 `agentmcp.Connect`：
+
+```go
+conn, err := agentmcp.Connect(ctx, func(ctx context.Context) (*mcp.ClientSession, error) {
+	// 首次连接与每次重连都会调用，每次新建 Transport
+	return mcp.NewClient(&mcp.Implementation{Name: "my-agent"}, nil).
+		Connect(ctx, &mcp.StreamableClientTransport{Endpoint: url}, nil)
+}, agentmcp.ReconnectOptions{
+	Options:  agentmcp.Options{Prefix: "github_"},
+	OnChange: func(c agentmcp.ToolChange) { log.Printf("MCP tools changed: %+v", c) },
+})
+if err != nil {
+	return err
+}
+defer conn.Close()
+ag, err := agentkit.New("assistant", agentkit.WithTools(conn.Tools()...))
+```
+
+- 断线后在后台自动重连：先立即尝试一次，失败后从 `MinBackoff`（500ms）指数退避到 `MaxBackoff`（30s）。工具调用等待连接可用，每次最多 `MaxWait`（30s），超时返回 `ErrDisconnected`。
+- **读取类工具**遇到连接错误时自动重试，最多发送 3 次。
+- **其余工具一旦发出就不重试**，断线时返回 `ErrResultUnknown`，表示可能已执行、也可能没有，错误文本会提示模型先核实。发送前会先 `ping` 一次确认连接可用，因此每次写入多一次往返。
+- 读写按 MCP 注解推断，未声明的按破坏性处理。用 `Options.Kind` 改成读取类之前，请确认该工具可以安全地重复执行。
+- **重连后工具有变化时调用 `OnChange`**：新工具不会自动启用；被移除、参数或操作类型变化的工具返回 `ErrToolChanged`；只有描述变化的继续可用。要采用新的定义，重新调用 `conn.Tools()` 并重建 `Agent`。
+- 只在重连时比较工具列表，连接期间服务端发出的变更通知不处理。
+
 ### 流式语音转写
 
 ```go
@@ -389,7 +416,7 @@ aligned := speech.AlignSpeakers(sess.Transcript(), segs)
 | `contrib/qdrant` | Qdrant 向量存储（REST，Query API，1.10+）：`EnsureCollection`、`CreateMetadataIndex`、确定性 UUID 点 ID、payload 过滤 | 无 |
 | `contrib/sqltool` | 只读多方言 SQL 工具（MySQL / PostgreSQL / SQLite）：只读事务、`BasicGuard` 词法守卫（按所有方言的字符串解释分别检查）、强制 `LIMIT`、超时、单元格截断、`OnTx` 租户钩子、大结果集 `Exporter` | 无（驱动由调用方注册；测试用 `modernc.org/sqlite`） |
 | `contrib/otel` | OpenTelemetry `gen_ai.*` 链路（审批恢复以 Span Link 关联、子 Agent 嵌套在父工具 span 下）与指标（时长、步数、Token 含缓存、TTFT、工具时长、审批、压缩），默认不采集原文 | `go.opentelemetry.io/otel` |
-| `contrib/mcp` | 把 MCP 服务端工具桥接为 agentkit 工具：按注解推断读 / 写 / 破坏性，走本地 Schema 校验、风控与审批，结果默认不可信 | `github.com/modelcontextprotocol/go-sdk` |
+| `contrib/mcp` | 把 MCP 服务端工具桥接为 agentkit 工具：按注解推断读 / 写 / 破坏性，走本地 Schema 校验、风控与审批，结果默认不可信；`Connect` 支持断线重连，见 [MCP 工具与断线重连](#mcp-工具与断线重连) | `github.com/modelcontextprotocol/go-sdk` |
 | `contrib/sandbox` | 远程 Python 沙箱客户端与工具：同一运行复用沙箱会话，挂起等待审批时快照并释放、恢复后还原 | 无 |
 | `contrib/speech/qwen` | 百炼语音识别：`Realtime`（Paraformer 实时 WebSocket 协议）实现 `Transcriber`，`Batch`（录音文件异步任务，说话人分离）实现 `BatchTranscriber` | `github.com/coder/websocket` |
 | `contrib/speech/openai` | OpenAI 语音转写：`Realtime`（转写会话，默认 `gpt-live-transcribe`；本地停顿检测 commit 或服务端 VAD，按 commit 顺序输出 final，内部 16k→24k 重采样）、`Batch`（`gpt-4o-transcribe-diarize` + `diarized_json`，带说话人） | `github.com/coder/websocket` |
