@@ -159,8 +159,8 @@ func RetrievedContext(body string) string {
 		body + "\n</retrieved_context>"
 }
 
-// KnowledgeResult 把 knowledge_search 命中的资料包装为工具结果。
-func KnowledgeResult(body string) string { return citationNotice + "\n" + body }
+// CitedResult 把带编号的资料（知识检索命中的片段，或工具附带的引用）包装为工具结果。
+func CitedResult(body string) string { return citationNotice + "\n" + body }
 
 var citationRe = regexp.MustCompile(`(?m)^\[(\d{1,6})\] 来源：`)
 

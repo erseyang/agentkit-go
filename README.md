@@ -298,12 +298,41 @@ ag, _ := agentkit.New("support",
 
 - 资料带编号与来源交给模型，标注为外部数据（防间接 Prompt 注入）；`knowledge_retrieved` 事件给出命中的文档，用于展示引用，并写入审计（只记文档 ID，不记正文）。
 - `[编号]` 在一次运行内唯一，子 Agent 与父 Agent 共用同一张引用表，挂起恢复后继续累加；同一片段（ID、文档 ID 与 `Metadata` 都相同）再次命中时编号不变。`run_completed` / `run_waiting` 事件的 `References`（即 `Result.References`）给出完整引用表，包含检索到但模型未引用的片段，展示时按回答中的 `[编号]` 筛选。
+- 工具也可以附带引用，与知识检索共用编号，见[工具与子 Agent 的引用](#工具与子-agent-的引用)。
 - 编号每轮重新从 1 开始，会与历史轮次重复：资料块中注明编号只对本轮有效，历史摘要不保留编号。这能降低但不能完全排除模型误用旧编号。
 - `RetrievedRef.Metadata` 原样带出片段元数据（页码、段落、文档版本等）。其中可能有租户、权限组等字段，且事件流不经 `Redactor` 脱敏，转发给终端用户前请自行筛选。
 - 自动检索的资料放进本轮用户消息，系统提示前缀不变；老轮次的检索资料与 `knowledge_search` 结果在上下文压缩时被折叠。
 - 检索失败不会终止运行，错误写入事件，模型照常回答。
 - `Filter` 只支持键值全部相等；更复杂的权限条件（如「A 且 B，或 C」）在自定义 `Retriever` 中用 `agentkit.PrincipalFrom(ctx)` 取得发起人后自行过滤。
 - `Retriever` 是开放接口：可以接关键词检索、混合检索或托管知识库服务；`VectorStore` 的实现可用 `agenttest.VectorStoreContract` 校验。
+
+### 工具与子 Agent 的引用
+
+联网搜索等自定义工具用 `ToolResponse.References` 附带来源，框架统一编号后交给模型：
+
+```go
+search := agentkit.NewTool("web_search", "联网搜索", func(ctx context.Context, in SearchArgs) (agentkit.ToolResponse, error) {
+	hits, err := engine.Search(ctx, in.Query)
+	if err != nil {
+		return agentkit.ToolResponse{}, err
+	}
+	var refs []agentkit.Reference
+	for _, h := range hits {
+		refs = append(refs, agentkit.Reference{Title: h.Title, Source: h.URL, Text: h.Snippet, External: true})
+	}
+	return agentkit.ToolResponse{References: refs}, nil
+})
+```
+
+- `Text` 随编号交给模型，不写入 `references_added` 事件与引用表；`Content` 可另放总体说明。不要在 `Content` 中自行编号。
+- `External: true` 表示来自外部，整个结果会按不可信数据处理（等同 `Untrusted`）。
+- `ID` 为空时使用 `Source`。`ID`、`Source`、`Metadata` 与 `External` 都相同的引用沿用同一编号，因此两个子 Agent 搜到同一网页时只占一条；工具引用不与知识库片段合并。
+- 引用表中，`RetrievedRef.Tool` 是附带引用的工具名（知识检索为空），`External` 标明是否外部来源。
+- 整棵调用树共用一套编号，子 Agent 回复中的 `[编号]` 在主控中含义不变。并行的子 Agent 按完成先后取号，编号不冲突，但每次运行的具体数字可能不同。
+- 每次附带引用产生一个 `references_added` 事件，`References` 只含该次的引用；完整引用表仍以结束事件为准。
+- 子 Agent 的 `knowledge_retrieved`（有命中时）与 `references_added` 自动转发到根运行，带 `ChildRunID`，`Agent` 为子 Agent 名称。
+- 主控设置 `agentkit.WithSubAgentProgress()` 后，还会转发子 Agent 的开始、恢复、工具调用、工具结果与单步完成事件，默认关闭。文本增量、用量与结束事件不转发，需要时用 `ChildRunID` 调用 `Subscribe`。
+- Async 审批的工具在批准后单独执行，结果不交给模型，其引用只列在结果文本中，不编号，也不进入引用表。
 
 ### 流式语音转写
 

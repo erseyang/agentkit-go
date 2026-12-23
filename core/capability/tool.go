@@ -30,6 +30,24 @@ type ToolResponse struct {
 	// Pending 非空表示真实结果被延迟（如子 Agent 挂起等待审批）；
 	// Content 此时是交给模型的占位结果。
 	Pending *Pending
+	// References 是本次结果依据的来源，与知识检索共用一套 [编号]。框架在 Content 之后附上
+	// 带编号的来源列表供模型引用，并写入 references_added 事件与最终的引用表。
+	// Content 中不要自行编号，否则会与框架分配的编号混淆；与来源一一对应的内容放在 Text 中。
+	References []Reference
+}
+
+// Reference 是工具结果附带的一条引用。
+type Reference struct {
+	// ID 标识来源；为空时使用 Source。ID、Source 与 Metadata 都相同的引用沿用同一编号
+	// （Source 为空时还要求来自同名工具），ID 与 Source 都为空则总是分配新编号。
+	ID     string
+	Title  string
+	Source string // URL、文件路径或系统编号
+	// Text 是该来源的内容或摘要，随编号交给模型，不写入 references_added 事件与引用表。可为空。
+	Text     string
+	Metadata map[string]string
+	// External 表示来自外部（如互联网）。结果中只要有一条外部引用，就按 Untrusted 处理。
+	External bool
 }
 
 // Pending 描述一个延迟的工具结果。

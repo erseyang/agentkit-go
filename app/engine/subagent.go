@@ -5,6 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
+	"slices"
+	"strconv"
 	"time"
 
 	"go.qbxhub.com/agentkit-go/app/projection"
@@ -18,7 +21,7 @@ import (
 //
 // 子 Agent 拥有独立上下文：它只看到任务说明，内部多轮工具调用不进入父会话历史，
 // 只把最终结论作为工具结果返回。子运行与父运行共享预算、发起人身份与存储，
-// 其审批事件会转发到根运行的事件流。
+// 其审批与引用事件会转发到根运行的事件流，进度事件按配置转发。
 type subAgentTool struct {
 	child *Engine
 	spec  capability.ToolSpec
@@ -124,7 +127,7 @@ func (e *Engine) newChild(ctx context.Context, parent *parentInfo) (*execution, 
 		e: e, stores: parent.stores, run: r, principal: parent.principal, budget: parent.budget, refs: parent.refs,
 		chain: parent.chain, proj: e.projector(parent.stores, id, parent.principal), release: func() {},
 		hook:  e.cfg.BeforeResume,
-		lease: lease, leaseCfg: parent.leaseCfg, rootToken: parent.rootToken,
+		lease: lease, leaseCfg: parent.leaseCfg, rootToken: parent.rootToken, progress: parent.progress,
 		children: newUsageMeter(conversation.Usage{}), parentUsage: parent.usage,
 	}
 	x.proj.Token = lease.token()
@@ -139,12 +142,26 @@ func (e *Engine) newChild(ctx context.Context, parent *parentInfo) (*execution, 
 	return x, nil
 }
 
+var citationMark = regexp.MustCompile(`\[(\d{1,6})\]`)
+
+// citedAnswer 在子 Agent 的回复引用了 [编号] 时，告诉父 Agent 这些编号可以直接沿用。
+func citedAnswer(text string, table *run.RefTable) string {
+	refs := table.Refs()
+	for _, m := range citationMark.FindAllStringSubmatch(text, -1) {
+		n, _ := strconv.Atoi(m[1])
+		if slices.ContainsFunc(refs, func(r run.RetrievedRef) bool { return r.Index == n }) {
+			return text + "\n\n[系统说明] 以上 [编号] 是本轮问答统一的引用编号，转述相关内容时请原样保留。"
+		}
+	}
+	return text
+}
+
 // toolResponse 持久化子运行结局，并转换为父运行看到的工具结果。
 func (x *execution) toolResponse(ctx context.Context, out runner.Outcome) (capability.ToolResponse, error) {
 	out = x.finish(ctx, out)
 	switch out.Status {
 	case run.StatusCompleted:
-		return capability.ToolResponse{Content: out.Message.Text()}, nil
+		return capability.ToolResponse{Content: citedAnswer(out.Message.Text(), x.refs)}, nil
 	case run.StatusWaiting:
 		b, _ := json.Marshal(map[string]any{
 			"status":       "pending_approval",
@@ -161,7 +178,7 @@ func (x *execution) toolResponse(ctx context.Context, out runner.Outcome) (capab
 	return capability.ToolResponse{}, fmt.Errorf("sub-agent %s failed: %w", x.e.name, out.Err)
 }
 
-// forwarder 把子运行的审批事件写入根运行事件流（不重复审计与观测）。
+// forwarder 把子运行的事件写入根运行事件流（不重复审计与观测）。
 func (e *Engine) forwarder(stores Stores, rootID string, token int64) *projection.Projector {
 	return &projection.Projector{Sink: stores.Events, RunID: rootID, Agent: e.name, Token: token}
 }

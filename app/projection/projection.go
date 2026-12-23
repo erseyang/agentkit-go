@@ -4,6 +4,7 @@
 package projection
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"strconv"
@@ -123,6 +124,16 @@ func (p *Projector) auditEntry(ev run.Event) (port.AuditEntry, bool) {
 		if ev.Retrieval.Error != "" {
 			e.Detail["error"] = ev.Retrieval.Error
 		}
+	case run.EventReferencesAdded:
+		if len(ev.References) == 0 {
+			return e, false
+		}
+		e.ToolName = ev.References[0].Tool
+		srcs := make([]string, 0, len(ev.References))
+		for _, r := range ev.References {
+			srcs = append(srcs, cmp.Or(r.Source, r.ID))
+		}
+		e.Detail["sources"] = strings.Join(srcs, ",")
 	default:
 		return e, false
 	}

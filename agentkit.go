@@ -149,6 +149,16 @@ func WithContextConfig(c ContextConfig) Option { return func(o *options) { o.cfg
 // 资料作为不可信数据交给模型，检索记录写入事件流与审计。
 func WithKnowledge(k KnowledgeConfig) Option { return func(o *options) { o.cfg.Knowledge = &k } }
 
+// WithSubAgentProgress 把子 Agent（含更深层的）的进度事件转发到根运行的事件流：
+// run_started、run_resumed、tool_call、tool_result、step_completed 与没有命中的
+// knowledge_retrieved。默认关闭，只在直接发起运行的 Agent 上设置才生效。
+//
+// 转发的事件带 ChildRunID，Agent 为子 Agent 名称。文本增量、用量与结束事件不转发，
+// 需要时用 ChildRunID 调用 Subscribe。审批与引用事件始终转发，不受此选项影响。
+func WithSubAgentProgress() Option {
+	return func(o *options) { o.eng.SubAgentProgress = true }
+}
+
 // WithAllowRunsWhileWaiting 允许会话在有运行挂起等待审批时继续发起新运行（默认拒绝）。
 func WithAllowRunsWhileWaiting() Option {
 	return func(o *options) { o.eng.AllowRunsWhileWaiting = true }
@@ -296,7 +306,7 @@ type Result struct {
 	TotalUsage Usage
 	// ApprovalIDs 是挂起时恢复前必须决策的审批单。
 	ApprovalIDs []string
-	// References 是本次运行（含子 Agent）检索到的全部片段，Index 对应回答中的 [编号]。
+	// References 是本次运行（含子 Agent）检索到的全部片段与工具附带的引用，Index 对应回答中的 [编号]。
 	References []RetrievedRef
 }
 

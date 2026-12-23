@@ -27,6 +27,8 @@ type (
 	Tool         = capability.Tool
 	ToolSpec     = capability.ToolSpec
 	ToolResponse = capability.ToolResponse
+	// Reference 是工具结果附带的引用（ToolResponse.References）。
+	Reference    = capability.Reference
 	ActionKind   = capability.ActionKind
 	JSONSchemaer = capability.JSONSchemaer
 	// CallInfo 是工具调用的上下文信息（运行 ID、调用 ID、审批人）。
@@ -184,6 +186,8 @@ const (
 	PurposeSummary   = run.PurposeSummary
 	// EventKnowledgeRetrieved 是知识检索事件（命中的文档与相关度，用于展示引用）。
 	EventKnowledgeRetrieved = run.EventKnowledgeRetrieved
+	// EventReferencesAdded 是工具附带引用的事件（References 为该次调用的引用）。
+	EventReferencesAdded = run.EventReferencesAdded
 
 	RetrieveByTool = runner.RetrieveByTool
 	RetrieveAuto   = runner.RetrieveAuto

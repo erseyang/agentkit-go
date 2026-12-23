@@ -723,6 +723,8 @@ type callResult struct {
 	// chunks 是待编号的检索片段，retrieval 是对应事件的详情。
 	chunks    []knowledge.Chunk
 	retrieval *run.Retrieval
+	// cited 是附带引用、待编号的工具响应。
+	cited *capability.ToolResponse
 }
 
 // execTools 并发执行工具，按调用顺序返回结果。返回前等待全部协程退出。
@@ -747,10 +749,16 @@ func (l *loop) execTools(ctx context.Context, calls []conversation.ToolCall) []c
 		}()
 	}
 	wg.Wait()
-	// 检索并行执行，编号在全部结束后按调用顺序分配：与完成先后无关，便于录制回放。
+	// 检索与工具并行执行，编号在全部结束后按调用顺序分配：与完成先后无关，便于录制回放。
 	for i := range results {
-		if cr := &results[i]; len(cr.chunks) > 0 {
-			cr.result.Content = contextmgr.KnowledgeResult(l.cite(cr.chunks, cr.retrieval))
+		cr := &results[i]
+		switch {
+		case len(cr.chunks) > 0:
+			cr.result.Content = contextmgr.CitedResult(l.cite(cr.chunks, cr.retrieval))
+		case cr.cited != nil:
+			content, refs := citeResponse(cr.result.Name, *cr.cited, l.req.Refs, l.r.ctxCfg.MaxToolOutputBytes)
+			cr.result.Content = content
+			cr.events = append(cr.events, run.Event{Type: run.EventReferencesAdded, References: refs})
 		}
 	}
 	return results
@@ -824,7 +832,11 @@ func (l *loop) invoke(ctx context.Context, call conversation.ToolCall) (cr callR
 	if err != nil {
 		return fail(err)
 	}
+	resp.Untrusted = resp.Untrusted || hasExternal(resp.References)
 	cr.result = l.toolResult(call, resp)
+	if len(resp.References) > 0 {
+		cr.cited = &resp
+	}
 	if resp.Pending != nil {
 		cr.pending = &run.PendingCall{
 			ToolCallID:  call.ID,
@@ -841,11 +853,7 @@ func (l *loop) toolResult(call conversation.ToolCall, resp capability.ToolRespon
 	content := contextmgr.TruncateToolOutput(resp.Content, l.r.ctxCfg.MaxToolOutputBytes)
 	if resp.Untrusted {
 		content = wrapUntrusted(content)
-		l.mu.Lock()
-		if !slices.Contains(l.untrusted, call.Name) {
-			l.untrusted = append(l.untrusted, call.Name)
-		}
-		l.mu.Unlock()
+		l.markUntrusted(call.Name)
 	}
 	return run.ToolResult{ToolCallID: call.ID, Name: call.Name, Content: content, Untrusted: resp.Untrusted}
 }
@@ -923,46 +931,55 @@ type ExecApprovedRequest struct {
 	Approval  *approval.Approval
 	Principal run.Principal // 原始发起人
 	Budget    *run.CallBudget
+	// Refs 用于为工具附带的引用编号；为空时（Async 审批，结果不交给模型）来源列表不带编号。
+	Refs *run.RefTable
 }
 
 // ExecApproved 执行一个已批准的调用：重过参数 Schema；参数被人工修改时再次经
 // PolicyEngine.Evaluate 复核（deny 拒绝执行；require_approval 视为已由本次审批覆盖）。
-// 返回结果内容与是否出错。
-func (r *Runner) ExecApproved(ctx context.Context, req ExecApprovedRequest) run.ToolResult {
+// 返回结果与工具附带的引用（已编号；Refs 为空时编号为 0）。
+func (r *Runner) ExecApproved(ctx context.Context, req ExecApprovedRequest) (run.ToolResult, []run.RetrievedRef) {
 	ctx = run.WithPrincipal(ctx, req.Principal)
 	ap := req.Approval
 	call := conversation.ToolCall{ID: ap.ToolCallID, Name: ap.ToolName, Arguments: ap.EffectiveArgs()}
 	t, ok := r.tools[ap.ToolName]
 	if !ok {
-		return errorResult(call, fmt.Errorf("unknown tool %q", ap.ToolName))
+		return errorResult(call, fmt.Errorf("unknown tool %q", ap.ToolName)), nil
 	}
 	if err := r.validators[ap.ToolName].Validate(call.Arguments); err != nil {
-		return errorResult(call, fmt.Errorf("invalid arguments: %w", err))
+		return errorResult(call, fmt.Errorf("invalid arguments: %w", err)), nil
 	}
 	if p := r.cfg.Policy; p != nil && ap.Modified() {
 		v, err := p.Evaluate(ctx, req.Principal, call, t.Kind())
 		if err != nil {
-			return errorResult(call, err)
+			return errorResult(call, err), nil
 		}
 		if v.Kind == port.VerdictDeny {
-			return errorResult(call, fmt.Errorf("modified arguments denied by policy: %s", v.Reason))
+			return errorResult(call, fmt.Errorf("modified arguments denied by policy: %s", v.Reason)), nil
 		}
 	}
 	if req.Budget != nil {
 		if err := req.Budget.TakeToolCall(); err != nil {
-			return errorResult(call, err)
+			return errorResult(call, err), nil
 		}
 	}
 	tctx := capability.WithCallInfo(ctx, capability.CallInfo{RunID: ap.RunID, ToolCallID: ap.ToolCallID, Approver: ap.Approver})
 	resp, err := safeCall(tctx, t, call.Arguments)
 	if err != nil {
-		return errorResult(call, err)
+		return errorResult(call, err), nil
 	}
-	content := contextmgr.TruncateToolOutput(resp.Content, r.ctxCfg.MaxToolOutputBytes)
+	resp.Untrusted = resp.Untrusted || hasExternal(resp.References)
+	res := run.ToolResult{ToolCallID: call.ID, Name: call.Name, Untrusted: resp.Untrusted}
+	if len(resp.References) > 0 {
+		var refs []run.RetrievedRef
+		res.Content, refs = citeResponse(call.Name, resp, req.Refs, r.ctxCfg.MaxToolOutputBytes)
+		return res, refs
+	}
+	res.Content = contextmgr.TruncateToolOutput(resp.Content, r.ctxCfg.MaxToolOutputBytes)
 	if resp.Untrusted {
-		content = wrapUntrusted(content)
+		res.Content = wrapUntrusted(res.Content)
 	}
-	return run.ToolResult{ToolCallID: call.ID, Name: call.Name, Content: content, Untrusted: resp.Untrusted}
+	return res, nil
 }
 
 func (r *Runner) knowledgeSpec() capability.ToolSpec {

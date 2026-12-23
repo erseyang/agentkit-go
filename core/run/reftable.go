@@ -6,7 +6,7 @@ import (
 	"sync"
 )
 
-// RefTable 是整棵父子调用树共享的引用表，为检索命中的片段分配从 1 开始、
+// RefTable 是整棵父子调用树共享的引用表，为检索命中的片段与工具附带的引用分配从 1 开始、
 // 不重复的编号，并发安全。子 Agent 复用父 Run 的同一个 *RefTable，
 // 因此子 Agent 回答中的 [编号] 在父 Agent 中含义不变。
 type RefTable struct {
@@ -34,6 +34,7 @@ func (t *RefTable) Reserve(last int) {
 // Assign 按顺序填写 refs 的 Index。同一片段（ID、DocID 与 Metadata 均相同）再次命中时
 // 沿用原编号，表中保留首次命中的信息；ID 为空的片段无法判断是否重复，总是分配新编号。
 // Metadata 参与比较，是因为文档更新后片段 ID 可能不变，而两个版本不能共用一条引用。
+// 工具附带的引用另需 Source 相同（为空时工具名相同），且不与知识库片段合并。
 func (t *RefTable) Assign(refs []RetrievedRef) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -57,7 +58,14 @@ func (t *RefTable) Refs() []RetrievedRef {
 }
 
 func sameChunk(a, b RetrievedRef) bool {
-	return a.ID != "" && a.ID == b.ID && a.DocID == b.DocID && maps.Equal(a.Metadata, b.Metadata)
+	if a.ID == "" || a.ID != b.ID || a.DocID != b.DocID || a.External != b.External || !maps.Equal(a.Metadata, b.Metadata) {
+		return false
+	}
+	if a.Tool == "" || b.Tool == "" {
+		return a.Tool == b.Tool
+	}
+	// 不同工具的 ID 可能只在各自范围内唯一（如都从 1 编号），没有 Source 佐证时不合并。
+	return a.Source == b.Source && (a.Source != "" || a.Tool == b.Tool)
 }
 
 func cloneRef(r RetrievedRef) RetrievedRef {

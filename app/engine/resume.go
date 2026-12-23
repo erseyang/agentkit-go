@@ -137,14 +137,14 @@ func (e *Engine) prepareResume(ctx context.Context, stores Stores, runID string,
 	}
 	proj.Token = lease.token()
 	x := &execution{e: e, stores: stores, run: claimed, principal: principal, proj: proj, release: release, hook: e.cfg.BeforeResume,
-		lease: lease, leaseCfg: leaseCfg, rootToken: lease.token(),
+		lease: lease, leaseCfg: leaseCfg, rootToken: lease.token(), progress: e.cfg.SubAgentProgress,
 		children: newUsageMeter(cp.ChildUsage)}
 	if parent != nil {
 		x.budget = parent.budget
 		x.refs = runner.RestoreRefs(parent.refs, cp)
 		x.chain = parent.chain
 		x.parentUsage, x.counted = parent.usage, cp.Usage.Add(cp.ChildUsage)
-		x.rootToken = parent.rootToken
+		x.rootToken, x.progress = parent.rootToken, parent.progress
 		x.forward = e.forwarder(stores, claimed.RootID, x.rootToken)
 		if x.hook == nil {
 			x.hook = parent.hook
@@ -260,9 +260,12 @@ func (x *execution) resolve(ctx context.Context, step int, p run.PendingCall) (o
 		base["comment"] = ap.Comment
 	}
 	if ap.Status == approval.StatusApproved {
-		content, isErr, err := executeApproved(ctx, x.e, x.stores, ap, x.principal, x.budget, x.hook)
+		content, isErr, refs, err := executeApproved(ctx, x.e, x.stores, ap, x.principal, x.budget, x.refs, x.hook)
 		if err != nil {
 			return nil, nil, err
+		}
+		if len(refs) > 0 {
+			x.emit(ctx, run.Event{Type: run.EventReferencesAdded, Step: step, References: refs})
 		}
 		if ap.Modified() {
 			base["args_modified"] = true
@@ -291,9 +294,9 @@ func (x *execution) emitResult(ctx context.Context, step int, p run.PendingCall,
 // executeApproved 执行一个已批准的调用并把结果记录在审批单上；已执行过的直接复用结果。
 // owner 是拥有该工具的 Engine，hook 是生效的 BeforeResume。
 func executeApproved(ctx context.Context, owner *Engine, stores Stores, ap *approval.Approval,
-	principal run.Principal, budget *run.CallBudget, hook BeforeResumeFunc) (content string, isErr bool, err error) {
+	principal run.Principal, budget *run.CallBudget, table *run.RefTable, hook BeforeResumeFunc) (content string, isErr bool, refs []run.RetrievedRef, err error) {
 	if ap.Executed {
-		return ap.Result, ap.ResultIsError, nil
+		return ap.Result, ap.ResultIsError, nil, nil
 	}
 	// ctx 可能来自审批人的请求，钩子与工具看到的应是发起人。
 	ctx = run.WithPrincipal(ctx, principal)
@@ -305,17 +308,18 @@ func executeApproved(ctx context.Context, owner *Engine, stores Stores, ap *appr
 		}
 	}
 	if !aborted {
-		res := owner.cfg.Runner.ExecApproved(ctx, runner.ExecApprovedRequest{Approval: ap, Principal: principal, Budget: budget})
+		var res run.ToolResult
+		res, refs = owner.cfg.Runner.ExecApproved(ctx, runner.ExecApprovedRequest{Approval: ap, Principal: principal, Budget: budget, Refs: table})
 		content, isErr = res.Content, res.IsError
 	}
 	prev := ap.Version
 	if err := ap.RecordResult(content, isErr, time.Now()); err != nil {
-		return "", false, err
+		return "", false, nil, err
 	}
 	if err := stores.Approvals.Save(context.WithoutCancel(ctx), ap, prev); err != nil {
-		return "", false, fmt.Errorf("record approval result: %w", err)
+		return "", false, nil, fmt.Errorf("record approval result: %w", err)
 	}
-	return content, isErr, nil
+	return content, isErr, refs, nil
 }
 
 // Decide 对审批单做出决策。
@@ -372,7 +376,7 @@ func (e *Engine) Decide(ctx context.Context, approvalID string, d approval.Decis
 	if owner == nil {
 		return ap, fmt.Errorf("%w: %q", ErrUnknownAgent, ap.Agent)
 	}
-	content, isErr, err := executeApproved(ctx, owner, stores, ap, principal, nil, hook)
+	content, isErr, _, err := executeApproved(ctx, owner, stores, ap, principal, nil, nil, hook)
 	if err != nil {
 		return ap, err
 	}

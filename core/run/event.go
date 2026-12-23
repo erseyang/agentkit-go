@@ -31,6 +31,8 @@ const (
 	EventContextCompacted EventType = "context_compacted"
 	// EventKnowledgeRetrieved 表示完成了一次知识检索（Retrieval 给出命中的片段，用于展示引用与审计）。
 	EventKnowledgeRetrieved EventType = "knowledge_retrieved"
+	// EventReferencesAdded 表示一次工具调用附带了引用（References 给出这次的引用，不是完整引用表）。
+	EventReferencesAdded EventType = "references_added"
 	// EventModelCall 表示一次模型调用结束（ModelCall 给出该次用量）。每次调用恰好一个，
 	// 包括没有工具调用的最后一步、失败或被取消的调用，以及上下文压缩的摘要调用。
 	EventModelCall EventType = "model_call"
@@ -88,10 +90,13 @@ type ToolResult struct {
 // 保证各方看到的数据一致。
 type Event struct {
 	// Seq 在写入事件流时分配。只有开启增量合并时，Observer 收到的增量事件为 0（尚未写入）。
-	Seq        uint64                 `json:"seq"`
-	RunID      string                 `json:"run_id"`
-	Agent      string                 `json:"agent"`
-	Type       EventType              `json:"type"`
+	Seq   uint64    `json:"seq"`
+	RunID string    `json:"run_id"`
+	Agent string    `json:"agent"`
+	Type  EventType `json:"type"`
+	// ChildRunID 只出现在从子 Agent 转发到根运行的事件上，是产生该事件的子运行；此时 RunID
+	// 与 Seq 属于根运行，Agent 是子 Agent。可用它订阅子运行自己的完整事件流。
+	ChildRunID string                 `json:"child_run_id,omitempty"`
 	Time       time.Time              `json:"time"`
 	Step       int                    `json:"step,omitempty"`
 	Delta      string                 `json:"delta,omitempty"`
@@ -130,7 +135,8 @@ type Event struct {
 	// Retrieval 是 knowledge_retrieved 的检索详情。
 	Retrieval *Retrieval `json:"retrieval,omitempty"`
 	// References 是 run_completed / run_waiting 时的完整引用表：调用树（含子 Agent）到此为止
-	// 检索到的全部片段，按编号升序。模型未必都引用了，展示时按回答中的 [编号] 筛选。
+	// 检索到的全部片段与工具附带的引用，按编号升序。模型未必都引用了，展示时按回答中的 [编号] 筛选。
+	// 在 references_added 上只含该次工具调用附带的引用。
 	References []RetrievedRef `json:"references,omitempty"`
 	// SchemaVersion 是事件结构版本，前端可据此兼容演进。
 	SchemaVersion int `json:"schema_version,omitempty"`
@@ -159,8 +165,9 @@ type Retrieval struct {
 	Error  string         `json:"error,omitempty"`
 }
 
-// RetrievedRef 是命中片段的引用信息，Index 与交给模型的 [编号] 一致，
+// RetrievedRef 是命中片段或工具附带来源的引用信息，Index 与交给模型的 [编号] 一致，
 // 在一次运行（含子 Agent）内唯一；同一片段再次命中时编号不变。
+// 工具附带的引用没有 DocID 与 Score。
 type RetrievedRef struct {
 	Index  int     `json:"index"`
 	ID     string  `json:"id"`
@@ -171,6 +178,10 @@ type RetrievedRef struct {
 	// Metadata 原样带出 Chunk.Metadata（页码、段落、文档版本等）。其中可能包含租户、权限组等
 	// 过滤字段，且事件流不经 Redactor 脱敏：转发给终端用户前应自行筛选。
 	Metadata map[string]string `json:"metadata,omitempty"`
+	// Tool 是附带该引用的工具名；来自知识检索时为空。
+	Tool string `json:"tool,omitempty"`
+	// External 表示来自外部来源（如互联网），由工具标记。
+	External bool `json:"external,omitempty"`
 }
 
 // SchemaVersion 是当前事件结构版本。

@@ -37,7 +37,8 @@ type execution struct {
 	refs      *run.RefTable
 	chain     []string // 父链路上的 Agent（不含本 Agent）
 	proj      *projection.Projector
-	forward   *projection.Projector // 子运行：把审批事件转发到根运行事件流
+	forward   *projection.Projector // 子运行：把审批、引用与可选的进度事件转发到根运行事件流
+	progress  bool                  // 是否转发进度事件，调用树共用根运行的配置
 	release   func()
 	err       error            // 失败原因（Stream 用来返回原始错误）
 	hook      BeforeResumeFunc // 本 Agent 的 BeforeResume，未设置时沿用父 Agent 的
@@ -65,6 +66,7 @@ type parentInfo struct {
 	hook      BeforeResumeFunc
 	leaseCfg  LeaseConfig
 	rootToken int64
+	progress  bool
 }
 
 type parentKey struct{}
@@ -84,10 +86,26 @@ func (x *execution) emit(ctx context.Context, ev run.Event) run.Event {
 		x.lease.lose()
 		return stored
 	}
-	if x.forward != nil && ev.Type == run.EventApprovalRequested {
+	if x.forward != nil && x.forwards(ev) {
+		ev.ChildRunID = x.run.ID
 		_, _ = x.forward.Emit(ctx, ev)
 	}
 	return stored
+}
+
+// forwards 报告子运行的事件是否转发到根运行。
+//
+// 结束事件不能转发：订阅方会以为根运行已结束。model_call 也不能，否则用量会重复统计。
+func (x *execution) forwards(ev run.Event) bool {
+	switch ev.Type {
+	case run.EventApprovalRequested, run.EventReferencesAdded:
+		return true
+	case run.EventKnowledgeRetrieved:
+		return x.progress || len(ev.Retrieval.Chunks) > 0
+	case run.EventRunStarted, run.EventRunResumed, run.EventToolCall, run.EventToolResult, run.EventStepCompleted:
+		return x.progress
+	}
+	return false
 }
 
 // prepareStart 校验请求、准入、加载会话并创建 Run。成功后调用方必须调用 x.release。
@@ -155,7 +173,7 @@ func (e *Engine) prepareStart(ctx context.Context, req StartRequest) (*execution
 		release: release,
 		hook:    e.cfg.BeforeResume,
 
-		lease: lease, leaseCfg: e.cfg.Lease, rootToken: lease.token(),
+		lease: lease, leaseCfg: e.cfg.Lease, rootToken: lease.token(), progress: e.cfg.SubAgentProgress,
 		children: newUsageMeter(conversation.Usage{}),
 	}
 	x.proj.Token = lease.token()
@@ -387,7 +405,7 @@ func (x *execution) asParent() *parentInfo {
 		stores: x.stores, runID: x.run.ID, rootID: x.run.RootID,
 		chain:     append(slices.Clone(x.chain), x.e.name),
 		principal: x.principal, blob: x.run.Principal, budget: x.budget, refs: x.refs, usage: x.children, hook: x.hook,
-		leaseCfg: x.leaseCfg, rootToken: x.rootToken,
+		leaseCfg: x.leaseCfg, rootToken: x.rootToken, progress: x.progress,
 	}
 }
 

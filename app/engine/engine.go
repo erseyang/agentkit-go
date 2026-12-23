@@ -103,6 +103,8 @@ type Config struct {
 	Heartbeat time.Duration
 	// Lease 控制执行期间的租约与跨实例取消的延迟。
 	Lease LeaseConfig
+	// SubAgentProgress 把子 Agent 的进度事件转发到根运行，只在根运行的 Agent 上生效。
+	SubAgentProgress bool
 	// AllowRunsWhileWaiting 允许会话在有挂起运行时继续发起新运行。
 	AllowRunsWhileWaiting bool
 }
