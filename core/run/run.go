@@ -65,7 +65,9 @@ type Principal struct {
 
 type principalKey struct{}
 
-// WithPrincipal 把发起人身份放进 ctx。框架在调用工具前设置，工具据此做租户隔离与鉴权。
+// WithPrincipal 把发起人身份放进 ctx。框架在每次执行（含恢复与子 Agent）开始时设置，
+// 工具、Retriever、LLM、摘要模型、SkillProvider、PolicyEngine 与 BeforeResume 据此做租户隔离与鉴权。
+// 调用方传入的 ctx 已带有其他身份时会被运行的发起人覆盖。
 func WithPrincipal(ctx context.Context, p Principal) context.Context {
 	return context.WithValue(ctx, principalKey{}, p)
 }
@@ -103,10 +105,14 @@ type Checkpoint struct {
 	// TurnStart 是本轮在 Messages 中的起始下标，完成时从这里切出 Turn 写入会话。
 	TurnStart int `json:"turn_start"`
 	// SessionVersion 是会话乐观锁版本。
-	SessionVersion int64              `json:"session_version"`
-	Step           int                `json:"step"`
-	Usage          conversation.Usage `json:"usage"`
-	BudgetUsed     Budget             `json:"budget_used"`
+	SessionVersion int64 `json:"session_version"`
+	Step           int   `json:"step"`
+	// Usage 是本运行自身到挂起为止的累计用量，恢复后在此基础上继续累加。
+	Usage conversation.Usage `json:"usage"`
+	// ChildUsage 是全部后代子运行到此为止的累计用量（含仍挂起的子运行已消耗的部分）。
+	// 子运行恢复后只补记新增部分。
+	ChildUsage conversation.Usage `json:"child_usage"`
+	BudgetUsed Budget             `json:"budget_used"`
 	// Pending 是尚未拿到真实结果的工具调用（Sync 审批或挂起的子 Agent）。
 	Pending []PendingCall `json:"pending,omitempty"`
 	// Awaiting 是恢复前必须全部决策完的审批单。
@@ -126,6 +132,8 @@ type Checkpoint struct {
 	CompactedTurns int `json:"compacted_turns,omitempty"`
 	// DroppedTurns 是本次运行裁剪掉、但不推进会话游标的轮次数。
 	DroppedTurns int `json:"dropped_turns,omitempty"`
+	// References 是调用树的引用表，恢复后编号据此继续累加。
+	References []RetrievedRef `json:"references,omitempty"`
 }
 
 // SkillRef 是锁定的 Skill 目录项。

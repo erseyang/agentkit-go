@@ -3,8 +3,8 @@
 // 调用方只需导入本包（以及所需的 adapter），内部的 core（run / approval / conversation 等）/ port / app 分层
 // 通过类型别名重导出，见 alias.go。
 //
-// 运行实体默认保存在进程内存（各业务包的 Memory* 实现），开箱即用；多副本部署时用
-// WithStores 换成共享存储实现，同一棵主从 Agent 树应使用同一组存储。
+// 运行实体默认保存在进程内存（各业务包的 Memory* 实现），开箱即用；需要重启后恢复或多副本
+// 部署时用 WithStores 换成持久化存储（如 contrib/sqlstore），同一棵主从 Agent 树应使用同一组存储。
 package agentkit
 
 import (
@@ -27,8 +27,9 @@ type Agent struct {
 }
 
 type options struct {
-	cfg runner.Config
-	eng engine.Config
+	deltaWindow time.Duration
+	cfg         runner.Config
+	eng         engine.Config
 }
 
 // Option 配置 Agent。
@@ -82,6 +83,16 @@ func WithMaxParallelTools(n int) Option { return func(o *options) { o.cfg.MaxPar
 // Stores 是运行实体的存储。字段为空时使用内存实现。
 type Stores = engine.Stores
 
+// WithDeltaMerging 把时间窗口内连续的 text_delta / reasoning_delta 合并成一条再写入事件流，
+// 减少持久化存储的写入次数，如 100 * time.Millisecond。代价是流式输出最多延迟一个窗口。
+// 默认（window <= 0）关闭，逐条写入。
+//
+// 其他事件写入前会先写出已合并的内容，顺序不变。Observer 仍实时收到每个增量，但此时增量
+// 尚未写入，其 Seq 为 0。
+func WithDeltaMerging(window time.Duration) Option {
+	return func(o *options) { o.deltaWindow = window }
+}
+
 // WithStores 设置运行、审批、会话与事件存储（为空的字段使用内存实现）。
 func WithStores(s Stores) Option { return func(o *options) { o.eng.Stores = s } }
 
@@ -111,6 +122,15 @@ func WithRunTimeout(d time.Duration) Option { return func(o *options) { o.eng.Ru
 // WithHeartbeat 设置 Subscribe 的心跳间隔，默认 15 秒。
 func WithHeartbeat(d time.Duration) Option { return func(o *options) { o.eng.Heartbeat = d } }
 
+// WithLease 设置执行期间的租约，仅在存储支持时生效（内存存储与 contrib/sqlstore 均支持）。
+//
+// ttl 是有效期（默认 30 秒）：执行方失联超过它，运行才会被 RecoverInterrupted 视为中断。
+// interval 是续租间隔（默认 3 秒），也是跨实例取消的延迟上限；每个执行中的运行每隔 interval
+// 写一次存储。传 0 使用默认值；ttl 至少为 interval 的两倍。子 Agent 沿用主控的设置。
+func WithLease(ttl, interval time.Duration) Option {
+	return func(o *options) { o.eng.Lease = engine.LeaseConfig{TTL: ttl, Interval: interval} }
+}
+
 // WithSkills 挂载领域技能。目录（名称 + 描述）常驻系统提示，运行开始时锁定版本，
 // 模型通过内置 load_skill 工具按需读取正文。
 func WithSkills(p SkillProvider) Option { return func(o *options) { o.cfg.Skills = p } }
@@ -129,6 +149,16 @@ func WithContextConfig(c ContextConfig) Option { return func(o *options) { o.cfg
 // 资料作为不可信数据交给模型，检索记录写入事件流与审计。
 func WithKnowledge(k KnowledgeConfig) Option { return func(o *options) { o.cfg.Knowledge = &k } }
 
+// WithSubAgentProgress 把子 Agent（含更深层的）的进度事件转发到根运行的事件流：
+// run_started、run_resumed、tool_call、tool_result、step_completed 与没有命中的
+// knowledge_retrieved。默认关闭，只在直接发起运行的 Agent 上设置才生效。
+//
+// 转发的事件带 ChildRunID，Agent 为子 Agent 名称。文本增量、用量与结束事件不转发，
+// 需要时用 ChildRunID 调用 Subscribe。审批与引用事件始终转发，不受此选项影响。
+func WithSubAgentProgress() Option {
+	return func(o *options) { o.eng.SubAgentProgress = true }
+}
+
 // WithAllowRunsWhileWaiting 允许会话在有运行挂起等待审批时继续发起新运行（默认拒绝）。
 func WithAllowRunsWhileWaiting() Option {
 	return func(o *options) { o.eng.AllowRunsWhileWaiting = true }
@@ -146,6 +176,7 @@ func New(name string, opts ...Option) (*Agent, error) {
 	}
 	s := &o.eng.Stores
 	s.FillMemoryDefaults()
+	s.Events = run.MergeDeltas(s.Events, o.deltaWindow)
 	o.eng.Runner = r
 	e, err := engine.New(o.eng)
 	if err != nil {
@@ -228,8 +259,21 @@ func (a *Agent) ResumeStream(ctx context.Context, runID string) iter.Seq2[Stream
 	return a.engine.ResumeStream(ctx, runID)
 }
 
-// Cancel 取消运行（本实例上执行中或挂起中的运行）。
+// Cancel 取消运行。本实例上执行中的运行立即中断，挂起中的直接取消；其他实例上执行中的运行
+// 由执行方在下一次续租时停止（见 WithLease），存储不支持租约时返回 ErrRunNotLocal。
+// 返回 nil 表示已取消或已发出请求，是否停止以事件流中的结束事件为准。
 func (a *Agent) Cancel(ctx context.Context, runID string) error { return a.engine.Cancel(ctx, runID) }
+
+// RecoverInterrupted 把执行方已失联（如进程崩溃）的运行标为 failed，错误代码为
+// interrupted（可用 errors.Is(err, ErrRunInterrupted) 判断），并写入结束事件、清除会话的等待标记，使会话可以继续使用。返回处理的
+// 运行 ID。不会自动重跑，因为工具可能已经执行过。
+//
+// 框架不会自动调用：请在启动时和运行期间定期调用（如每 30 秒）。它处理存储中的全部运行，
+// 不限于本 Agent 的，每组存储有一个调用者即可；多个实例同时调用也是安全的。
+// 存储不支持租约时返回 ErrLeaseUnsupported。
+func (a *Agent) RecoverInterrupted(ctx context.Context) ([]string, error) {
+	return a.engine.RecoverInterrupted(ctx)
+}
 
 // GetRun 读取运行记录。
 func (a *Agent) GetRun(ctx context.Context, runID string) (*RunRecord, error) {
@@ -252,53 +296,70 @@ func (a *Agent) Shutdown(ctx context.Context) error { return a.engine.Shutdown(c
 // Result 是一次阻塞运行的结果。
 type Result struct {
 	RunID string
-	// Status 为 completed，或挂起时为 waiting（此时 Message 是阶段性结论）。
+	// Status 为 completed，或挂起时为 waiting（此时 Message 是阶段性结论）；
+	// 与 error 一起返回时为 failed / cancelled / expired。
 	Status  RunStatus
 	Message Message
-	Usage   Usage
+	// Usage 是本运行自身的累计用量，TotalUsage 另含全部子 Agent 运行。挂起恢复后都会
+	// 继续累加，同一 RunID 以最后一次的结果为准，不要相加。
+	Usage      Usage
+	TotalUsage Usage
 	// ApprovalIDs 是挂起时恢复前必须决策的审批单。
 	ApprovalIDs []string
+	// References 是本次运行（含子 Agent）检索到的全部片段与工具附带的引用，Index 对应回答中的 [编号]。
+	References []RetrievedRef
 }
 
 // Text 返回最终回复文本。
 func (r *Result) Text() string { return r.Message.Text() }
 
-// Run 阻塞执行直到完成或挂起。
+// Run 阻塞执行直到完成或挂起。运行开始后失败或被取消时，返回 error 的同时
+// 也返回 Result，其中有 RunID、Status 与已消耗的用量；没能开始时 Result 为 nil。
 func (a *Agent) Run(ctx context.Context, req RunRequest) (*Result, error) {
 	return collect(a.RunStream(ctx, req))
 }
 
-// ResumeRun 阻塞恢复挂起的运行，直到完成或再次挂起。
+// ResumeRun 阻塞恢复挂起的运行，直到完成或再次挂起。失败时的返回值同 Run。
 func (a *Agent) ResumeRun(ctx context.Context, runID string) (*Result, error) {
 	return collect(a.ResumeStream(ctx, runID))
 }
 
 func collect(events iter.Seq2[StreamEvent, error]) (*Result, error) {
 	for ev, err := range events {
-		if err != nil {
-			return nil, err
-		}
-		var status RunStatus
+		res := &Result{RunID: ev.RunID, ApprovalIDs: ev.ApprovalIDs, References: ev.References}
 		switch ev.Type {
 		case EventRunCompleted:
-			status = run.StatusCompleted
+			res.Status = run.StatusCompleted
 		case EventRunWaiting:
-			status = run.StatusWaiting
+			res.Status = run.StatusWaiting
+		case EventRunFailed:
+			res.Status = run.StatusFailed
 		case EventRunCancelled:
-			return nil, context.Canceled
+			res.Status = run.StatusCancelled
+			if err == nil {
+				err = context.Canceled
+			}
 		case EventRunExpired:
-			return nil, ErrRunExpired
+			res.Status = run.StatusExpired
+			if err == nil {
+				err = ErrRunExpired
+			}
 		default:
+			if err != nil {
+				return nil, err
+			}
 			continue
 		}
-		res := &Result{RunID: ev.RunID, Status: status, ApprovalIDs: ev.ApprovalIDs}
 		if ev.Message != nil {
 			res.Message = *ev.Message
 		}
 		if ev.Usage != nil {
 			res.Usage = *ev.Usage
 		}
-		return res, nil
+		if ev.TotalUsage != nil {
+			res.TotalUsage = *ev.TotalUsage
+		}
+		return res, err
 	}
 	return nil, errors.New("agentkit: run ended without completion")
 }

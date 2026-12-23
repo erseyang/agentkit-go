@@ -48,6 +48,17 @@ func (o *Observer) OnEvent(ctx context.Context, ev run.Event) {
 	if u := ev.Usage; u != nil {
 		attrs = append(attrs, slog.Int("prompt_tokens", u.PromptTokens), slog.Int("completion_tokens", u.CompletionTokens), slog.Int("cached_tokens", u.CachedTokens))
 	}
+	if u := ev.TotalUsage; u != nil {
+		attrs = append(attrs, slog.Int("total_prompt_tokens", u.PromptTokens), slog.Int("total_completion_tokens", u.CompletionTokens), slog.Bool("usage_estimated", u.Estimated))
+	}
+	if m := ev.ModelCall; m != nil {
+		attrs = append(attrs, slog.String("purpose", m.Purpose), slog.String("model", m.Model),
+			slog.Int("prompt_tokens", m.Usage.PromptTokens), slog.Int("completion_tokens", m.Usage.CompletionTokens),
+			slog.Int("cached_tokens", m.Usage.CachedTokens), slog.Bool("usage_estimated", m.Usage.Estimated))
+		if m.Error != "" {
+			attrs = append(attrs, slog.String("error", m.Error))
+		}
+	}
 	level := slog.LevelInfo
 	if c := ev.Compaction; c != nil {
 		attrs = append(attrs, slog.Int("level", c.Level), slog.Int("before_tokens", c.BeforeTokens),

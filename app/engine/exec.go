@@ -34,12 +34,22 @@ type execution struct {
 	run       *run.Run
 	principal run.Principal
 	budget    *run.CallBudget
+	refs      *run.RefTable
 	chain     []string // 父链路上的 Agent（不含本 Agent）
 	proj      *projection.Projector
-	forward   *projection.Projector // 子运行：把审批事件转发到根运行事件流
+	forward   *projection.Projector // 子运行：把审批、引用与可选的进度事件转发到根运行事件流
+	progress  bool                  // 是否转发进度事件，调用树共用根运行的配置
 	release   func()
 	err       error            // 失败原因（Stream 用来返回原始错误）
 	hook      BeforeResumeFunc // 本 Agent 的 BeforeResume，未设置时沿用父 Agent 的
+
+	lease     *keeper     // 本运行的租约；存储不支持时为 nil
+	leaseCfg  LeaseConfig // 调用树共用根运行的配置
+	rootToken int64       // 根运行的令牌，用于向根事件流转发
+
+	children    *usageMeter        // 后代子运行的累计用量
+	parentUsage *usageMeter        // 子运行：父运行的 children
+	counted     conversation.Usage // 子运行：挂起前已计入父运行的累计用量
 }
 
 // parentInfo 经 ctx 传给子 Agent 工具。
@@ -51,7 +61,12 @@ type parentInfo struct {
 	principal run.Principal
 	blob      []byte
 	budget    *run.CallBudget
+	refs      *run.RefTable
+	usage     *usageMeter // 父运行的 children
 	hook      BeforeResumeFunc
+	leaseCfg  LeaseConfig
+	rootToken int64
+	progress  bool
 }
 
 type parentKey struct{}
@@ -66,11 +81,31 @@ func parentFrom(ctx context.Context) *parentInfo {
 }
 
 func (x *execution) emit(ctx context.Context, ev run.Event) run.Event {
-	stored, _ := x.proj.Emit(ctx, ev)
-	if x.forward != nil && ev.Type == run.EventApprovalRequested {
+	stored, err := x.proj.Emit(ctx, ev)
+	if errors.Is(err, run.ErrLeaseLost) {
+		x.lease.lose()
+		return stored
+	}
+	if x.forward != nil && x.forwards(ev) {
+		ev.ChildRunID = x.run.ID
 		_, _ = x.forward.Emit(ctx, ev)
 	}
 	return stored
+}
+
+// forwards 报告子运行的事件是否转发到根运行。
+//
+// 结束事件不能转发：订阅方会以为根运行已结束。model_call 也不能，否则用量会重复统计。
+func (x *execution) forwards(ev run.Event) bool {
+	switch ev.Type {
+	case run.EventApprovalRequested, run.EventReferencesAdded:
+		return true
+	case run.EventKnowledgeRetrieved:
+		return x.progress || len(ev.Retrieval.Chunks) > 0
+	case run.EventRunStarted, run.EventRunResumed, run.EventToolCall, run.EventToolResult, run.EventStepCompleted:
+		return x.progress
+	}
+	return false
 }
 
 // prepareStart 校验请求、准入、加载会话并创建 Run。成功后调用方必须调用 x.release。
@@ -126,16 +161,22 @@ func (e *Engine) prepareStart(ctx context.Context, req StartRequest) (*execution
 		ID: id, RootID: id, SessionID: req.SessionID, AgentName: e.name,
 		Status: run.StatusRunning, Principal: blob, CreatedAt: now, UpdatedAt: now,
 	}
-	if err := stores.Runs.Create(ctx, r); err != nil {
+	lease, err := createRun(ctx, stores, r, e.cfg.Lease)
+	if err != nil {
 		return fail(err)
 	}
 	x := &execution{
 		e: e, stores: stores, run: r, principal: req.Principal,
 		budget:  run.NewCallBudget(e.cfg.Runner.Config().Budget),
+		refs:    run.NewRefTable(nil),
 		proj:    e.projector(stores, id, req.Principal),
 		release: release,
 		hook:    e.cfg.BeforeResume,
+
+		lease: lease, leaseCfg: e.cfg.Lease, rootToken: lease.token(), progress: e.cfg.SubAgentProgress,
+		children: newUsageMeter(conversation.Usage{}),
 	}
+	x.proj.Token = lease.token()
 	msgs := append(slices.Clone(history), req.Input...)
 	rreq := runner.Request{
 		Messages:       msgs,
@@ -191,7 +232,8 @@ func (e *Engine) launch(ctx context.Context, cancel context.CancelFunc, x *execu
 	done := make(chan struct{})
 	id := x.run.ID
 	e.mu.Lock()
-	e.active[id] = &activeRun{cancel: cancel}
+	a := &activeRun{cancel: cancel}
+	e.active[id] = a
 	e.mu.Unlock()
 	e.wg.Add(1)
 	go func() {
@@ -201,9 +243,13 @@ func (e *Engine) launch(ctx context.Context, cancel context.CancelFunc, x *execu
 		defer x.release()
 		defer func() {
 			e.mu.Lock()
-			delete(e.active, id)
+			if e.active[id] == a { // 挂起后可能已被重新恢复
+				delete(e.active, id)
+			}
 			e.mu.Unlock()
 		}()
+		ctx, stop := x.lease.hold(ctx)
+		defer stop()
 		body(ctx)
 	}()
 	return done
@@ -240,6 +286,23 @@ func (e *Engine) Subscribe(ctx context.Context, runID string, afterSeq uint64) i
 	return e.subscribe(ctx, e.cfg.Stores, runID, afterSeq, nil)
 }
 
+// endEventGrace 是运行状态变为结束后，等待其结束事件写入的最长时间。
+const endEventGrace = 5 * time.Second
+
+// endedBefore 报告序号不大于 seq 的事件中是否已有终态的结束事件，即订阅者已经读过它。
+func endedBefore(ctx context.Context, sink run.EventSink, runID string, seq uint64) bool {
+	evs, err := sink.Read(ctx, runID, 0, 0)
+	if err != nil {
+		return true
+	}
+	for _, ev := range evs {
+		if ev.Seq <= seq && ev.Type.Ends() && ev.Type != run.EventRunWaiting {
+			return true
+		}
+	}
+	return false
+}
+
 func (e *Engine) subscribe(ctx context.Context, stores Stores, runID string, afterSeq uint64, done <-chan struct{}) iter.Seq2[run.Event, error] {
 	return func(yield func(run.Event, error) bool) {
 		if _, err := stores.Runs.Get(ctx, runID); err != nil {
@@ -269,7 +332,18 @@ func (e *Engine) subscribe(ctx context.Context, stores Stores, runID string, aft
 			if done == nil {
 				// 运行已终止且没有更多事件：直接结束，避免永远等待。
 				if r, err := stores.Runs.Get(ctx, runID); err == nil && r.Status.Terminal() {
-					if more, _ := stores.Events.Read(ctx, runID, last, 1); len(more) == 0 {
+					if more, _ := stores.Events.Read(ctx, runID, last, 1); len(more) > 0 {
+						continue
+					}
+					// 结束事件在状态之后写入：刚结束的运行再等一小会儿，避免漏掉它。
+					left := endEventGrace - time.Since(r.UpdatedAt)
+					if left <= 0 || endedBefore(ctx, stores.Events, runID, last) {
+						return
+					}
+					wctx, cancel := context.WithTimeout(ctx, min(left, endEventGrace))
+					err := stores.Events.Wait(wctx, runID, last)
+					cancel()
+					if err != nil {
 						return
 					}
 					continue
@@ -308,13 +382,17 @@ func (x *execution) execute(ctx context.Context, rreq runner.Request) runner.Out
 	rreq.RunID, rreq.RootRunID = x.run.ID, x.run.RootID
 	rreq.Chain = x.chain
 	rreq.Budget = x.budget
+	rreq.Refs = x.refs
 	rreq.Approvals = x.stores.Approvals
 	rreq.Principal = x.principal
 	rreq.OnPending = func(ctx context.Context) {
 		if x.run.Status == run.StatusRunning {
-			_ = updateRun(ctx, x.stores.Runs, x.run, func(r *run.Run) error {
+			err := updateRun(ctx, x.stores.Runs, x.run, func(r *run.Run) error {
 				return r.TransitionTo(run.StatusPartiallyWaiting, time.Now())
 			})
+			if x.lease.taken(err) {
+				x.lease.lose()
+			}
 		}
 	}
 	ctx = withParent(ctx, x.asParent())
@@ -326,15 +404,26 @@ func (x *execution) asParent() *parentInfo {
 	return &parentInfo{
 		stores: x.stores, runID: x.run.ID, rootID: x.run.RootID,
 		chain:     append(slices.Clone(x.chain), x.e.name),
-		principal: x.principal, blob: x.run.Principal, budget: x.budget, hook: x.hook,
+		principal: x.principal, blob: x.run.Principal, budget: x.budget, refs: x.refs, usage: x.children, hook: x.hook,
+		leaseCfg: x.leaseCfg, rootToken: x.rootToken, progress: x.progress,
 	}
 }
 
-// finish 持久化结局并写入结束事件。持久化不随 ctx 取消。
-func (x *execution) finish(ctx context.Context, out runner.Outcome) run.Event {
+// finish 持久化结局并写入结束事件，返回实际结局（保存失败时会变为 failed）。持久化不随 ctx 取消。
+// 失去租约时什么也不写，结局以接管者写入的为准。
+func (x *execution) finish(ctx context.Context, out runner.Outcome) runner.Outcome {
+	interrupted := errors.Is(context.Cause(ctx), run.ErrInterrupted)
 	ctx = context.WithoutCancel(ctx)
 	repo := x.stores.Runs
 	now := time.Now()
+	// 先确认租约再写会话与状态：之后的一个 TTL 内不会被接管。
+	switch held, lost := x.lease.confirm(ctx); {
+	case lost:
+		x.settleUsage(out.Usage)
+		return x.lostOutcome(out)
+	case !held && out.Status != run.StatusFailed, interrupted && errors.Is(out.Err, context.Canceled):
+		out.Status, out.Err = run.StatusFailed, run.ErrInterrupted
+	}
 	if out.Status == run.StatusCompleted {
 		if err := x.appendTurn(ctx, out); err != nil {
 			out.Status, out.Err = run.StatusFailed, fmt.Errorf("append session turn: %w", err)
@@ -346,9 +435,26 @@ func (x *execution) finish(ctx context.Context, out runner.Outcome) run.Event {
 		}
 	}
 
+	total := x.settleUsage(out.Usage)
+	if out.Status == run.StatusWaiting {
+		out.Checkpoint.ChildUsage = x.children.get()
+		// 快照没有存下来就无法恢复：不能报告等待审批，否则批准后什么也不会发生。
+		err := updateRun(ctx, repo, x.run, func(r *run.Run) error { return r.Suspend(out.Checkpoint, now) })
+		if x.lease.taken(err) {
+			return x.lostOutcome(out)
+		}
+		if err != nil {
+			out.Status, out.Err = run.StatusFailed, fmt.Errorf("save suspended run: %w", err)
+		} else if x.lease != nil {
+			// 挂起前最后一刻的取消请求：保存之后不会再有新请求，此时检查不会遗漏。
+			if requested, err := x.lease.renew(ctx); err == nil && requested {
+				out.Status, out.Err = run.StatusFailed, context.Canceled
+			}
+		}
+	}
 	switch out.Status {
 	case run.StatusCompleted:
-		_ = updateRun(ctx, repo, x.run, func(r *run.Run) error {
+		err := updateRun(ctx, repo, x.run, func(r *run.Run) error {
 			if r.Status == run.StatusPartiallyWaiting {
 				_ = r.TransitionTo(run.StatusRunning, now)
 			}
@@ -356,13 +462,17 @@ func (x *execution) finish(ctx context.Context, out runner.Outcome) run.Event {
 			r.Checkpoint = nil
 			return r.TransitionTo(run.StatusCompleted, now)
 		})
-		return x.emit(ctx, run.Event{Type: run.EventRunCompleted, Step: out.Checkpoint.Step, Message: &out.Message, Usage: &out.Usage})
+		if x.lease.taken(err) {
+			return x.lostOutcome(out)
+		}
+		x.emit(ctx, run.Event{Type: run.EventRunCompleted, Step: out.Checkpoint.Step, Message: &out.Message, Usage: &out.Usage, TotalUsage: &total, References: out.Checkpoint.References})
+		return out
 	case run.StatusWaiting:
-		_ = updateRun(ctx, repo, x.run, func(r *run.Run) error { return r.Suspend(out.Checkpoint, now) })
-		return x.emit(ctx, run.Event{
-			Type: run.EventRunWaiting, Step: out.Checkpoint.Step, Message: &out.Message, Usage: &out.Usage,
-			ApprovalIDs: out.Checkpoint.Awaiting,
+		x.emit(ctx, run.Event{
+			Type: run.EventRunWaiting, Step: out.Checkpoint.Step, Message: &out.Message, Usage: &out.Usage, TotalUsage: &total,
+			ApprovalIDs: out.Checkpoint.Awaiting, References: out.Checkpoint.References,
 		})
+		return out
 	}
 
 	x.err = out.Err
@@ -370,11 +480,17 @@ func (x *execution) finish(ctx context.Context, out runner.Outcome) run.Event {
 	if errors.Is(out.Err, context.Canceled) {
 		status, typ = run.StatusCancelled, run.EventRunCancelled
 	}
-	_ = updateRun(ctx, repo, x.run, func(r *run.Run) error {
+	err := updateRun(ctx, repo, x.run, func(r *run.Run) error {
 		r.Error = out.Err.Error()
 		return r.TransitionTo(status, now)
 	})
-	return x.emit(ctx, run.Event{Type: typ, Error: out.Err.Error(), Code: errorCode(out.Err)})
+	if x.lease.taken(err) {
+		return out // 结局以接管者（或直接取消挂起运行的一方）写入的为准
+	}
+	// 运行不会再恢复：清除它此前挂起时留下的标记，否则会话会一直拒绝新运行。
+	clearSessionWaiting(ctx, x.stores.Sessions, x.run.SessionID, x.run.ID)
+	x.emit(ctx, run.Event{Type: typ, Usage: &out.Usage, TotalUsage: &total, Error: out.Err.Error(), Code: errorCode(out.Err)})
+	return out
 }
 
 // appendTurn 把本轮消息作为一个原子 Turn 追加到会话（乐观锁）。

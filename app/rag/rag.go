@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"go.qbxhub.com/agentkit-go/core/knowledge"
+	"go.qbxhub.com/agentkit-go/core/run"
 	"go.qbxhub.com/agentkit-go/port"
 )
 
@@ -96,6 +97,15 @@ func embedText(c knowledge.Chunk) string {
 
 // Render 把检索结果渲染为交给模型的资料块（编号从 1 开始，单片最多 maxChars 个字符）。
 func Render(chunks []knowledge.Chunk, maxChars int) string {
+	return render(chunks, func(i int) int { return i + 1 }, maxChars)
+}
+
+// RenderRefs 同 Render，但使用 refs 中已分配的编号。refs 与 chunks 一一对应。
+func RenderRefs(chunks []knowledge.Chunk, refs []run.RetrievedRef, maxChars int) string {
+	return render(chunks, func(i int) int { return refs[i].Index }, maxChars)
+}
+
+func render(chunks []knowledge.Chunk, index func(int) int, maxChars int) string {
 	var b strings.Builder
 	for i, c := range chunks {
 		src := c.Source
@@ -105,7 +115,7 @@ func Render(chunks []knowledge.Chunk, maxChars int) string {
 		if c.Title != "" {
 			src = c.Title + " · " + src
 		}
-		fmt.Fprintf(&b, "[%d] 来源：%s（相关度 %.2f）\n%s\n", i+1, src, c.Score, truncate(c.Text, maxChars))
+		fmt.Fprintf(&b, "[%d] 来源：%s（相关度 %.2f）\n%s\n", index(i), src, c.Score, truncate(c.Text, maxChars))
 		if i < len(chunks)-1 {
 			b.WriteString("\n")
 		}

@@ -28,6 +28,15 @@ type ChatRequest struct {
 	MaxTokens      int
 }
 
+// ChatChunk.FinishReason 的统一取值。适配器把厂商的结束原因映射到这些值，
+// 没有对应项时保留厂商原文。
+const (
+	FinishStop          = "stop"           // 正常结束
+	FinishToolCalls     = "tool_calls"     // 等待工具结果
+	FinishLength        = "length"         // 达到输出上限，内容被截断
+	FinishContentFilter = "content_filter" // 模型拒绝回答或被安全策略拦截
+)
+
 // ChatChunk 是流式响应的一个增量。
 //
 // 适配器负责把并发 ToolCall 碎片拼接完整，在 ToolCalls 中只给出完整调用
@@ -51,7 +60,14 @@ type LLMCapabilities struct {
 
 // LLM 是文本（多模态）流式模型端口。
 //
-// 实现必须保证：消费端中途停止迭代或 ctx 取消时，释放底层连接与全部协程。
+// 实现必须保证：
+//
+//   - 消费端中途停止迭代或 ctx 取消时，释放底层连接与全部协程；
+//   - 失败时返回 *ProviderError，并如实设置 Partial；
+//   - 厂商要求回传的字段放入 ProviderMeta，键名带厂商前缀；忽略不认识的键
+//     （同一会话可能切换过厂商），不得因此报错。
+//
+// 可用 agenttest.LLMContract 校验以上约定。
 type LLM interface {
 	Capabilities() LLMCapabilities
 	Stream(ctx context.Context, req ChatRequest) iter.Seq2[ChatChunk, error]

@@ -120,6 +120,8 @@ type Request struct {
 	ResponseFormat *port.ResponseFormat
 	// Budget 为调用树共享预算；为空时按 Config.Budget 新建。子 Agent 传入父预算。
 	Budget *run.CallBudget
+	// Refs 为调用树共享引用表；为空时按 Checkpoint 恢复或新建。子 Agent 传入父运行的引用表。
+	Refs *run.RefTable
 	// Approvals 保存风控要求的审批单；为空时需审批的调用直接报错。
 	Approvals approval.Repository
 	// OnPending 在某一步新产生 Sync 待审项后被调用（在执行协程内，不并发）。
@@ -132,7 +134,8 @@ type Outcome struct {
 	Status run.Status
 	// Message 是最终回复；waiting 时是阶段性结论（可能为空）。
 	Message conversation.Message
-	Usage   conversation.Usage
+	// Usage 是本运行自身的累计用量（含 Checkpoint 中挂起前的部分），不含子 Agent。
+	Usage conversation.Usage
 	// Checkpoint 是结束时的完整状态；waiting 时据此恢复，completed 时用于写入会话。
 	Checkpoint *run.Checkpoint
 	Err        error
@@ -227,7 +230,7 @@ func (r *Runner) Tools() []capability.Tool {
 //
 // 消费端中途 break 时，底层模型连接与全部工具协程都会被取消并等待退出。
 // 运行失败时最后一个事件为 run_failed，且同时携带非 nil error；
-// 挂起时最后一个事件为 run_waiting。
+// 挂起时最后一个事件为 run_waiting。结束事件只带 Usage：子 Agent 的用量由 Engine 汇总。
 func (r *Runner) Stream(ctx context.Context, req Request) iter.Seq2[run.Event, error] {
 	return func(yield func(run.Event, error) bool) {
 		ctx, cancel := context.WithCancel(ctx)
@@ -252,11 +255,11 @@ func (r *Runner) Stream(ctx context.Context, req Request) iter.Seq2[run.Event, e
 		out := r.Execute(ctx, req, func(ev run.Event) { send(ev, nil) })
 		switch out.Status {
 		case run.StatusCompleted:
-			send(run.Event{Type: run.EventRunCompleted, Step: out.Checkpoint.Step, Message: &out.Message, Usage: &out.Usage}, nil)
+			send(run.Event{Type: run.EventRunCompleted, Step: out.Checkpoint.Step, Message: &out.Message, Usage: &out.Usage, References: out.Checkpoint.References}, nil)
 		case run.StatusWaiting:
-			send(run.Event{Type: run.EventRunWaiting, Step: out.Checkpoint.Step, Message: &out.Message, Usage: &out.Usage}, nil)
+			send(run.Event{Type: run.EventRunWaiting, Step: out.Checkpoint.Step, Message: &out.Message, Usage: &out.Usage, References: out.Checkpoint.References}, nil)
 		default:
-			send(run.Event{Type: run.EventRunFailed, Error: out.Err.Error()}, out.Err)
+			send(run.Event{Type: run.EventRunFailed, Usage: &out.Usage, Error: out.Err.Error()}, out.Err)
 		}
 	}
 }
@@ -273,8 +276,29 @@ func (r *Runner) Execute(ctx context.Context, req Request, emit func(run.Event))
 	if req.Budget == nil {
 		req.Budget = run.NewCallBudget(r.cfg.Budget)
 	}
+	if req.Refs == nil {
+		req.Refs = RestoreRefs(nil, req.Checkpoint)
+	}
+	// 覆盖 ctx 中可能已有的其他身份（如恢复请求带来的审批人），检索、模型、Skill 等环节都据此取得发起人。
+	ctx = run.WithPrincipal(ctx, req.Principal)
 	l := &loop{r: r, req: req, emit: emit, errCount: map[string]int{}}
 	return l.run(ctx)
+}
+
+// RestoreRefs 按检查点恢复引用表；shared 非空时（子 Agent）沿用父运行的引用表。
+// 旧检查点没有引用表：跳过本轮消息中已交给模型的编号，避免新旧编号重复。
+func RestoreRefs(shared *run.RefTable, cp *run.Checkpoint) *run.RefTable {
+	if cp == nil {
+		cp = &run.Checkpoint{}
+	}
+	t := shared
+	if t == nil {
+		t = run.NewRefTable(cp.References)
+	}
+	if len(cp.References) == 0 && cp.TurnStart <= len(cp.Messages) {
+		t.Reserve(contextmgr.LastCitation(cp.Messages[cp.TurnStart:]))
+	}
+	return t
 }
 
 type loop struct {
@@ -431,6 +455,7 @@ func (l *loop) lockSkills(ctx context.Context) error {
 }
 
 // retrieve 执行一次检索并生成事件（检索失败不终止运行，错误写入事件）。
+// 事件中的片段由 cite 填写。
 func (l *loop) retrieve(ctx context.Context, mode, query string, topK int) ([]knowledge.Chunk, run.Event) {
 	k := l.r.cfg.Knowledge
 	q := knowledge.Query{Text: query, TopK: topK, MinScore: k.MinScore}
@@ -443,10 +468,18 @@ func (l *loop) retrieve(ctx context.Context, mode, query string, topK int) ([]kn
 		info.Error = err.Error()
 		chunks = nil
 	}
-	for i, c := range chunks {
-		info.Chunks = append(info.Chunks, run.RetrievedRef{Index: i + 1, ID: c.ID, DocID: c.DocID, Title: c.Title, Source: c.Source, Score: c.Score})
-	}
 	return chunks, run.Event{Type: run.EventKnowledgeRetrieved, Step: l.step, Retrieval: info}
+}
+
+// cite 为片段分配编号并写入检索事件，返回使用相同编号、标注为外部数据的资料块。
+func (l *loop) cite(chunks []knowledge.Chunk, info *run.Retrieval) string {
+	refs := make([]run.RetrievedRef, len(chunks))
+	for i, c := range chunks {
+		refs[i] = run.RetrievedRef{ID: c.ID, DocID: c.DocID, Title: c.Title, Source: c.Source, Score: c.Score, Metadata: maps.Clone(c.Metadata)}
+	}
+	l.req.Refs.Assign(refs)
+	info.Chunks = refs
+	return wrapUntrusted(rag.RenderRefs(chunks, refs, l.r.cfg.Knowledge.MaxChunkChars))
 }
 
 // autoRetrieve 用本轮用户输入检索，把资料放进本轮第一条用户消息（位于运行时信息之后、用户输入之前）。
@@ -461,12 +494,13 @@ func (l *loop) autoRetrieve(ctx context.Context) {
 		return
 	}
 	chunks, ev := l.retrieve(ctx, string(RetrieveAuto), query, k.TopK)
-	l.emit(ev)
 	if len(chunks) == 0 {
+		l.emit(ev)
 		return
 	}
+	text := contextmgr.RetrievedContext(l.cite(chunks, ev.Retrieval))
+	l.emit(ev)
 	l.markUntrusted(contextmgr.KnowledgeToolName)
-	text := contextmgr.RetrievedContext(wrapUntrusted(rag.Render(chunks, k.MaxChunkChars)))
 	m.Parts = append([]conversation.ContentPart{conversation.TextPart(text)}, m.Parts...)
 }
 
@@ -501,13 +535,9 @@ func (l *loop) compact(ctx context.Context) error {
 	st := &contextmgr.State{Messages: l.msgs, TurnStart: l.turnStart, TurnBounds: l.turnBounds, Summary: l.summary,
 		Compacted: l.compacted, Dropped: l.dropped}
 	var budgetErr error
-	info := contextmgr.NewCompactor(cfg, l.est).Compact(ctx, st, func(u conversation.Usage) error {
-		l.usage = l.usage.Add(u)
-		if err := l.req.Budget.AddTokens(u.Total()); err != nil {
-			budgetErr = err
-			return err
-		}
-		return nil
+	info := contextmgr.NewCompactor(cfg, l.est).Compact(ctx, st, func(m run.ModelCall) error {
+		budgetErr = l.record(m)
+		return budgetErr
 	})
 	if budgetErr != nil {
 		return budgetErr
@@ -557,6 +587,7 @@ func (l *loop) checkpoint(awaiting []string) *run.Checkpoint {
 		CursorBase:       l.cursorBase,
 		CompactedTurns:   l.compacted,
 		DroppedTurns:     l.dropped,
+		References:       l.req.Refs.Refs(),
 	}
 }
 
@@ -597,12 +628,43 @@ func (l *loop) selectTools(ctx context.Context) {
 	}
 }
 
-// callLLM 调用模型并转发增量事件。
+// record 记录一次模型调用：计入累计用量、发出 model_call 事件并计入预算。
+func (l *loop) record(m run.ModelCall) error {
+	l.usage = l.usage.Add(m.Usage)
+	l.emit(run.Event{Type: run.EventModelCall, Step: l.step, ModelCall: &m})
+	return l.req.Budget.AddTokens(m.Usage.Total())
+}
+
+// callLLM 调用模型并转发增量事件。无论成败，调用结束后都记录一次用量。
 func (l *loop) callLLM(ctx context.Context, msgs []conversation.Message) (conversation.Message, error) {
+	if err := ctx.Err(); err != nil {
+		return conversation.Message{}, err // 压缩期间已取消：没有发起调用
+	}
+	msg, reported, outBytes, err := l.streamLLM(ctx, msgs)
+
+	call := run.ModelCall{Purpose: run.PurposeInference, Model: l.r.cfg.Model}
+	if err != nil {
+		call.Error = err.Error()
+	}
+	prompt := 0
+	switch {
+	case reported != nil:
+		call.Usage, prompt = *reported, reported.PromptTokens
+	case contextmgr.Billable(ctx, err, outBytes):
+		call.Usage = l.est.EstimateUsage(l.summary, l.msgs, outBytes)
+	}
+	l.est.Observe(prompt, len(l.msgs)) // 估算值不作为后续估算的基线
+	if berr := l.record(call); err == nil {
+		err = berr
+	}
+	return msg, err
+}
+
+// streamLLM 读取一次流式响应。usage 为空表示厂商没有返回用量；
+// outBytes 是已收到的输出字节数，用于估算。
+func (l *loop) streamLLM(ctx context.Context, msgs []conversation.Message) (msg conversation.Message, usage *conversation.Usage, outBytes int, err error) {
 	var text strings.Builder
-	var prompt int
-	defer func() { l.est.Observe(prompt, len(l.msgs)) }()
-	msg := conversation.Message{Role: conversation.RoleAssistant}
+	msg.Role = conversation.RoleAssistant
 	req := port.ChatRequest{
 		Model:          l.r.cfg.Model,
 		Messages:       msgs,
@@ -611,10 +673,21 @@ func (l *loop) callLLM(ctx context.Context, msgs []conversation.Message) (conver
 	}
 	for ch, err := range l.r.cfg.LLM.Stream(ctx, req) {
 		if err != nil {
-			return msg, err
+			return msg, usage, outBytes, err
+		}
+		if ch.Usage != nil {
+			sum := *ch.Usage
+			if usage != nil {
+				sum = usage.Add(sum)
+			}
+			usage = &sum
+		}
+		outBytes += len(ch.TextDelta) + len(ch.ReasoningDelta)
+		for _, tc := range ch.ToolCalls {
+			outBytes += len(tc.Name) + len(tc.Arguments)
 		}
 		if err := ctx.Err(); err != nil {
-			return msg, err
+			return msg, usage, outBytes, err
 		}
 		if ch.ReasoningDelta != "" {
 			l.emit(run.Event{Type: run.EventReasoningDelta, Step: l.step, Delta: ch.ReasoningDelta})
@@ -630,21 +703,14 @@ func (l *loop) callLLM(ctx context.Context, msgs []conversation.Message) (conver
 			}
 			msg.ProviderMeta[k] = v
 		}
-		if ch.Usage != nil {
-			prompt = ch.Usage.PromptTokens
-			l.usage = l.usage.Add(*ch.Usage)
-			if err := l.req.Budget.AddTokens(ch.Usage.Total()); err != nil {
-				return msg, err
-			}
-		}
 	}
 	if err := ctx.Err(); err != nil {
-		return msg, err
+		return msg, usage, outBytes, err
 	}
 	if text.Len() > 0 {
 		msg.Parts = []conversation.ContentPart{conversation.TextPart(text.String())}
 	}
-	return msg, nil
+	return msg, usage, outBytes, nil
 }
 
 // callResult 是一次工具调用的完整结果（在工具协程中产生，由执行协程统一发出事件）。
@@ -653,6 +719,12 @@ type callResult struct {
 	pending *run.PendingCall
 	wait    *waitRequest
 	events  []run.Event
+
+	// chunks 是待编号的检索片段，retrieval 是对应事件的详情。
+	chunks    []knowledge.Chunk
+	retrieval *run.Retrieval
+	// cited 是附带引用、待编号的工具响应。
+	cited *capability.ToolResponse
 }
 
 // execTools 并发执行工具，按调用顺序返回结果。返回前等待全部协程退出。
@@ -677,6 +749,18 @@ func (l *loop) execTools(ctx context.Context, calls []conversation.ToolCall) []c
 		}()
 	}
 	wg.Wait()
+	// 检索与工具并行执行，编号在全部结束后按调用顺序分配：与完成先后无关，便于录制回放。
+	for i := range results {
+		cr := &results[i]
+		switch {
+		case len(cr.chunks) > 0:
+			cr.result.Content = contextmgr.CitedResult(l.cite(cr.chunks, cr.retrieval))
+		case cr.cited != nil:
+			content, refs := citeResponse(cr.result.Name, *cr.cited, l.req.Refs, l.r.ctxCfg.MaxToolOutputBytes)
+			cr.result.Content = content
+			cr.events = append(cr.events, run.Event{Type: run.EventReferencesAdded, References: refs})
+		}
+	}
 	return results
 }
 
@@ -743,12 +827,16 @@ func (l *loop) invoke(ctx context.Context, call conversation.ToolCall) (cr callR
 		return callResult{result: errorResult(call, err)}, false
 	}
 
-	tctx := run.WithPrincipal(capability.WithCallInfo(ctx, capability.CallInfo{RunID: l.req.RunID, ToolCallID: call.ID}), l.req.Principal)
+	tctx := capability.WithCallInfo(ctx, capability.CallInfo{RunID: l.req.RunID, ToolCallID: call.ID})
 	resp, err := safeCall(tctx, t, call.Arguments)
 	if err != nil {
 		return fail(err)
 	}
+	resp.Untrusted = resp.Untrusted || hasExternal(resp.References)
 	cr.result = l.toolResult(call, resp)
+	if len(resp.References) > 0 {
+		cr.cited = &resp
+	}
 	if resp.Pending != nil {
 		cr.pending = &run.PendingCall{
 			ToolCallID:  call.ID,
@@ -765,11 +853,7 @@ func (l *loop) toolResult(call conversation.ToolCall, resp capability.ToolRespon
 	content := contextmgr.TruncateToolOutput(resp.Content, l.r.ctxCfg.MaxToolOutputBytes)
 	if resp.Untrusted {
 		content = wrapUntrusted(content)
-		l.mu.Lock()
-		if !slices.Contains(l.untrusted, call.Name) {
-			l.untrusted = append(l.untrusted, call.Name)
-		}
-		l.mu.Unlock()
+		l.markUntrusted(call.Name)
 	}
 	return run.ToolResult{ToolCallID: call.ID, Name: call.Name, Content: content, Untrusted: resp.Untrusted}
 }
@@ -847,45 +931,55 @@ type ExecApprovedRequest struct {
 	Approval  *approval.Approval
 	Principal run.Principal // 原始发起人
 	Budget    *run.CallBudget
+	// Refs 用于为工具附带的引用编号；为空时（Async 审批，结果不交给模型）来源列表不带编号。
+	Refs *run.RefTable
 }
 
 // ExecApproved 执行一个已批准的调用：重过参数 Schema；参数被人工修改时再次经
 // PolicyEngine.Evaluate 复核（deny 拒绝执行；require_approval 视为已由本次审批覆盖）。
-// 返回结果内容与是否出错。
-func (r *Runner) ExecApproved(ctx context.Context, req ExecApprovedRequest) run.ToolResult {
+// 返回结果与工具附带的引用（已编号；Refs 为空时编号为 0）。
+func (r *Runner) ExecApproved(ctx context.Context, req ExecApprovedRequest) (run.ToolResult, []run.RetrievedRef) {
+	ctx = run.WithPrincipal(ctx, req.Principal)
 	ap := req.Approval
 	call := conversation.ToolCall{ID: ap.ToolCallID, Name: ap.ToolName, Arguments: ap.EffectiveArgs()}
 	t, ok := r.tools[ap.ToolName]
 	if !ok {
-		return errorResult(call, fmt.Errorf("unknown tool %q", ap.ToolName))
+		return errorResult(call, fmt.Errorf("unknown tool %q", ap.ToolName)), nil
 	}
 	if err := r.validators[ap.ToolName].Validate(call.Arguments); err != nil {
-		return errorResult(call, fmt.Errorf("invalid arguments: %w", err))
+		return errorResult(call, fmt.Errorf("invalid arguments: %w", err)), nil
 	}
 	if p := r.cfg.Policy; p != nil && ap.Modified() {
 		v, err := p.Evaluate(ctx, req.Principal, call, t.Kind())
 		if err != nil {
-			return errorResult(call, err)
+			return errorResult(call, err), nil
 		}
 		if v.Kind == port.VerdictDeny {
-			return errorResult(call, fmt.Errorf("modified arguments denied by policy: %s", v.Reason))
+			return errorResult(call, fmt.Errorf("modified arguments denied by policy: %s", v.Reason)), nil
 		}
 	}
 	if req.Budget != nil {
 		if err := req.Budget.TakeToolCall(); err != nil {
-			return errorResult(call, err)
+			return errorResult(call, err), nil
 		}
 	}
-	tctx := run.WithPrincipal(capability.WithCallInfo(ctx, capability.CallInfo{RunID: ap.RunID, ToolCallID: ap.ToolCallID, Approver: ap.Approver}), req.Principal)
+	tctx := capability.WithCallInfo(ctx, capability.CallInfo{RunID: ap.RunID, ToolCallID: ap.ToolCallID, Approver: ap.Approver})
 	resp, err := safeCall(tctx, t, call.Arguments)
 	if err != nil {
-		return errorResult(call, err)
+		return errorResult(call, err), nil
 	}
-	content := contextmgr.TruncateToolOutput(resp.Content, r.ctxCfg.MaxToolOutputBytes)
+	resp.Untrusted = resp.Untrusted || hasExternal(resp.References)
+	res := run.ToolResult{ToolCallID: call.ID, Name: call.Name, Untrusted: resp.Untrusted}
+	if len(resp.References) > 0 {
+		var refs []run.RetrievedRef
+		res.Content, refs = citeResponse(call.Name, resp, req.Refs, r.ctxCfg.MaxToolOutputBytes)
+		return res, refs
+	}
+	res.Content = contextmgr.TruncateToolOutput(resp.Content, r.ctxCfg.MaxToolOutputBytes)
 	if resp.Untrusted {
-		content = wrapUntrusted(content)
+		res.Content = wrapUntrusted(res.Content)
 	}
-	return run.ToolResult{ToolCallID: call.ID, Name: call.Name, Content: content, Untrusted: resp.Untrusted}
+	return res, nil
 }
 
 func (r *Runner) knowledgeSpec() capability.ToolSpec {
@@ -903,7 +997,8 @@ func (r *Runner) knowledgeSpec() capability.ToolSpec {
 	}
 }
 
-// knowledgeSearch 执行模型发起的检索，结果作为不可信数据返回。
+// knowledgeSearch 执行模型发起的检索，结果作为不可信数据返回；
+// 命中的片段由 execTools 统一编号后写入结果。
 func (l *loop) knowledgeSearch(ctx context.Context, call conversation.ToolCall) (callResult, bool) {
 	var in struct {
 		Query string `json:"query"`
@@ -926,7 +1021,8 @@ func (l *loop) knowledgeSearch(ctx context.Context, call conversation.ToolCall) 
 	content := "知识库中没有找到相关资料。"
 	if len(chunks) > 0 {
 		l.markUntrusted(call.Name)
-		content = wrapUntrusted(rag.Render(chunks, k.MaxChunkChars))
+		content = ""
+		cr.chunks, cr.retrieval = chunks, ev.Retrieval
 	}
 	cr.result = run.ToolResult{ToolCallID: call.ID, Name: call.Name, Content: content, Untrusted: len(chunks) > 0}
 	return cr, false

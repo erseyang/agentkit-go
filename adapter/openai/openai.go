@@ -3,8 +3,6 @@
 package openai
 
 import (
-	"bufio"
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -12,8 +10,8 @@ import (
 	"iter"
 	"net/http"
 	"strings"
-	"time"
 
+	"go.qbxhub.com/agentkit-go/adapter/internal/llmhttp"
 	"go.qbxhub.com/agentkit-go/core/conversation"
 	"go.qbxhub.com/agentkit-go/port"
 )
@@ -51,9 +49,7 @@ var _ port.LLM = (*Client)(nil)
 // New 创建客户端。
 func New(cfg Config) *Client {
 	if cfg.HTTPClient == nil {
-		tr := http.DefaultTransport.(*http.Transport).Clone()
-		tr.ResponseHeaderTimeout = 2 * time.Minute
-		cfg.HTTPClient = &http.Client{Transport: tr}
+		cfg.HTTPClient = llmhttp.StreamClient()
 	}
 	cfg.BaseURL = strings.TrimRight(cfg.BaseURL, "/")
 	return &Client{cfg: cfg}
@@ -66,47 +62,31 @@ func (c *Client) Capabilities() port.LLMCapabilities { return c.cfg.Capabilities
 //
 // 文本与思考增量逐个推送；ToolCall 碎片按 index 拼接，完整调用与 Usage、
 // FinishReason、ProviderMeta 一起在最后一个 chunk 给出。消费端停止迭代或 ctx
-// 取消时关闭响应体。
+// 取消时关闭响应体。失败时返回 *port.ProviderError（厂商错误可继续用 *APIError 与 Err* 判别）。
 func (c *Client) Stream(ctx context.Context, req port.ChatRequest) iter.Seq2[port.ChatChunk, error] {
 	return func(yield func(port.ChatChunk, error) bool) {
-		body, err := c.buildRequest(req)
-		if err != nil {
-			yield(port.ChatChunk{}, err)
-			return
-		}
-		resp, err := c.do(ctx, body)
-		if err != nil {
-			yield(port.ChatChunk{}, err)
-			return
-		}
-		defer resp.Body.Close()
-		readStream(resp.Body, yield)
+		llmhttp.Stream(ctx, provider, yield, func(emit func(port.ChatChunk) bool) error {
+			body, err := c.buildRequest(req)
+			if err != nil {
+				return llmhttp.BadRequest(provider, err)
+			}
+			ep := llmhttp.Endpoint{Provider: provider, Client: c.cfg.HTTPClient, ParseError: newAPIError}
+			resp, err := ep.Post(ctx, c.cfg.BaseURL+"/chat/completions", body,
+				map[string]string{"Accept": "text/event-stream"}, authHeader(c.cfg.APIKey), c.cfg.Headers)
+			if err != nil {
+				return err
+			}
+			defer resp.Body.Close()
+			return readStream(resp.Body, emit)
+		})
 	}
 }
 
-func (c *Client) do(ctx context.Context, body []byte) (*http.Response, error) {
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, c.cfg.BaseURL+"/chat/completions", bytes.NewReader(body))
-	if err != nil {
-		return nil, fmt.Errorf("openai: %w", err)
+func authHeader(key string) map[string]string {
+	if key == "" {
+		return nil
 	}
-	httpReq.Header.Set("Content-Type", "application/json")
-	httpReq.Header.Set("Accept", "text/event-stream")
-	if c.cfg.APIKey != "" {
-		httpReq.Header.Set("Authorization", "Bearer "+c.cfg.APIKey)
-	}
-	for k, v := range c.cfg.Headers {
-		httpReq.Header.Set(k, v)
-	}
-	resp, err := c.cfg.HTTPClient.Do(httpReq)
-	if err != nil {
-		return nil, fmt.Errorf("openai: %w", err)
-	}
-	if resp.StatusCode/100 != 2 {
-		defer resp.Body.Close()
-		b, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
-		return nil, newAPIError(resp.StatusCode, b)
-	}
-	return resp, nil
+	return map[string]string{"Authorization": "Bearer " + key}
 }
 
 // ---- 响应流解析 ----
@@ -203,36 +183,26 @@ func (a *toolAssembler) result() []conversation.ToolCall {
 	return out
 }
 
-func readStream(r io.Reader, yield func(port.ChatChunk, error) bool) {
-	sc := bufio.NewScanner(r)
-	sc.Buffer(make([]byte, 0, 64<<10), 8<<20)
-
+func readStream(r io.Reader, emit func(port.ChatChunk) bool) error {
 	var (
 		tools     toolAssembler
 		reasoning strings.Builder
 		usage     *conversation.Usage
 		finish    string
 		done      bool
+		stopped   bool
 	)
-	for sc.Scan() {
-		line := sc.Text()
-		data, ok := strings.CutPrefix(line, "data:")
-		if !ok {
-			continue // 空行、注释（:keep-alive）、event: 等
-		}
-		data = strings.TrimSpace(data)
+	err := llmhttp.ReadSSE(r, func(data string) (bool, error) {
 		if data == "[DONE]" {
 			done = true
-			break
+			return false, nil
 		}
 		var ch wireChunk
 		if err := json.Unmarshal([]byte(data), &ch); err != nil {
-			yield(port.ChatChunk{}, fmt.Errorf("openai: decode stream chunk: %w", err))
-			return
+			return false, llmhttp.Malformed(provider, err)
 		}
 		if ch.Error != nil {
-			yield(port.ChatChunk{}, &APIError{StatusCode: http.StatusOK, Type: ch.Error.Type, Code: ch.Error.codeString(), Message: ch.Error.Message})
-			return
+			return false, (&APIError{StatusCode: http.StatusOK, Type: ch.Error.Type, Code: ch.Error.codeString(), Message: ch.Error.Message}).unified()
 		}
 		if ch.Usage != nil {
 			usage = ch.Usage.toDomain()
@@ -242,8 +212,9 @@ func readStream(r io.Reader, yield func(port.ChatChunk, error) bool) {
 			r := d.ReasoningContent + d.Reasoning
 			if r != "" || d.Content != "" {
 				reasoning.WriteString(r)
-				if !yield(port.ChatChunk{ReasoningDelta: r, TextDelta: d.Content}, nil) {
-					return
+				if !emit(port.ChatChunk{ReasoningDelta: r, TextDelta: d.Content}) {
+					stopped = true
+					return false, nil
 				}
 			}
 			for _, tc := range d.ToolCalls {
@@ -253,14 +224,13 @@ func readStream(r io.Reader, yield func(port.ChatChunk, error) bool) {
 				finish = *choice.FinishReason
 			}
 		}
-	}
-	if err := sc.Err(); err != nil {
-		yield(port.ChatChunk{}, fmt.Errorf("openai: read stream: %w", err))
-		return
+		return true, nil
+	})
+	if err != nil || stopped {
+		return err
 	}
 	if !done && finish == "" {
-		yield(port.ChatChunk{}, fmt.Errorf("openai: stream ended unexpectedly: %w", io.ErrUnexpectedEOF))
-		return
+		return llmhttp.Truncated(provider)
 	}
 
 	final := port.ChatChunk{FinishReason: finish, Usage: usage}
@@ -271,7 +241,8 @@ func readStream(r io.Reader, yield func(port.ChatChunk, error) bool) {
 		b, _ := json.Marshal(reasoning.String())
 		final.ProviderMeta = map[string]json.RawMessage{MetaReasoningContent: b}
 	}
-	yield(final, nil)
+	emit(final)
+	return nil
 }
 
 func (u *wireUsage) toDomain() *conversation.Usage {

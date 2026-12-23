@@ -27,6 +27,8 @@ type (
 	Tool         = capability.Tool
 	ToolSpec     = capability.ToolSpec
 	ToolResponse = capability.ToolResponse
+	// Reference 是工具结果附带的引用（ToolResponse.References）。
+	Reference    = capability.Reference
 	ActionKind   = capability.ActionKind
 	JSONSchemaer = capability.JSONSchemaer
 	// CallInfo 是工具调用的上下文信息（运行 ID、调用 ID、审批人）。
@@ -55,7 +57,7 @@ type (
 	VectorStore = knowledge.VectorStore
 	// Splitter 按段落 / 句子边界切分文档。
 	Splitter = knowledge.Splitter
-	// Embedder 是文本向量化端口（adapter/openai 提供 OpenAI 兼容实现）。
+	// Embedder 是文本向量化端口（adapter/openai、adapter/gemini 提供实现）。
 	Embedder  = port.Embedder
 	EmbedKind = port.EmbedKind
 	// VectorRetriever 用 Embedder + VectorStore 实现 Retriever；Indexer 负责切分、向量化与入库。
@@ -84,6 +86,8 @@ type (
 	RunRecord = run.Run
 	// StreamEvent 是推送给调用方的事件。
 	StreamEvent = run.Event
+	// ModelCall 是 model_call 事件中单次模型调用的用量。
+	ModelCall = run.ModelCall
 )
 
 // 审批。
@@ -98,17 +102,23 @@ type (
 
 // 端口。
 type (
-	LLM                 = port.LLM
+	LLM = port.LLM
+	// ProviderError 是各模型适配器返回的统一错误，用 errors.As 取出；
+	// ErrorKind 是其类别，可直接用于 errors.Is。
+	ProviderError       = port.ProviderError
+	ErrorKind           = port.ErrorKind
 	PolicyEngine        = port.PolicyEngine
 	Observer            = port.Observer
 	Verdict             = port.Verdict
 	EventSink           = run.EventSink
+	FencedEventSink     = run.FencedEventSink
 	AuditLogger         = port.AuditLogger
 	AuditEntry          = port.AuditEntry
 	Redactor            = port.Redactor
 	PrincipalCodec      = port.PrincipalCodec
 	AdmissionController = port.AdmissionController
 	RunRepository       = run.Repository
+	LeaseRepository     = run.LeaseRepository
 	ApprovalRepository  = approval.Repository
 	SessionRepository   = conversation.SessionRepository
 )
@@ -122,6 +132,16 @@ const (
 	ActionRead        = capability.ActionRead
 	ActionWrite       = capability.ActionWrite
 	ActionDestructive = capability.ActionDestructive
+
+	ErrorAuth          = port.ErrorAuth
+	ErrorRateLimited   = port.ErrorRateLimited
+	ErrorBadRequest    = port.ErrorBadRequest
+	ErrorNotFound      = port.ErrorNotFound
+	ErrorContextLength = port.ErrorContextLength
+	ErrorServer        = port.ErrorServer
+	ErrorTimeout       = port.ErrorTimeout
+	ErrorNetwork       = port.ErrorNetwork
+	ErrorCanceled      = port.ErrorCanceled
 
 	VerdictAllow           = port.VerdictAllow
 	VerdictDeny            = port.VerdictDeny
@@ -159,8 +179,15 @@ const (
 	EventRunExpired        = run.EventRunExpired
 	EventHeartbeat         = run.EventHeartbeat
 	EventContextCompacted  = run.EventContextCompacted
+	// EventModelCall 在每次模型调用结束时发出，带该次用量（含失败、取消与摘要调用）。
+	EventModelCall = run.EventModelCall
+
+	PurposeInference = run.PurposeInference
+	PurposeSummary   = run.PurposeSummary
 	// EventKnowledgeRetrieved 是知识检索事件（命中的文档与相关度，用于展示引用）。
 	EventKnowledgeRetrieved = run.EventKnowledgeRetrieved
+	// EventReferencesAdded 是工具附带引用的事件（References 为该次调用的引用）。
+	EventReferencesAdded = run.EventReferencesAdded
 
 	RetrieveByTool = runner.RetrieveByTool
 	RetrieveAuto   = runner.RetrieveAuto
@@ -178,7 +205,7 @@ const (
 var (
 	// CallInfoFrom 在工具内取出调用信息。
 	CallInfoFrom = capability.CallInfoFrom
-	// PrincipalFrom 在工具内取出发起人身份（审批后执行时同样是发起人）。
+	// PrincipalFrom 在工具、Retriever、LLM 等扩展点内取出发起人身份（恢复与审批后执行时同样是发起人）。
 	PrincipalFrom = run.PrincipalFrom
 	// WithPrincipal 把发起人身份放进 ctx（单测中直接调用工具时使用）。
 	WithPrincipal = run.WithPrincipal
@@ -212,6 +239,12 @@ var (
 	ErrSessionWaiting = engine.ErrSessionWaiting
 	// ErrSessionConflict 表示会话被并发写入（乐观锁冲突）。
 	ErrSessionConflict = conversation.ErrVersionConflict
+	// ErrRunNotLocal 表示运行正在其他实例上执行，且存储不支持跨实例取消。
+	ErrRunNotLocal = engine.ErrRunNotLocal
+	// ErrRunInterrupted 表示执行方失联，运行被标为中断。
+	ErrRunInterrupted = run.ErrInterrupted
+	// ErrLeaseUnsupported 表示存储不支持租约。
+	ErrLeaseUnsupported = engine.ErrLeaseUnsupported
 	// ErrRunFinished 表示运行已结束。
 	ErrRunFinished = engine.ErrRunFinished
 	// ErrInvalidModifiedArgs 表示审批人修改的参数不符合工具 Schema。

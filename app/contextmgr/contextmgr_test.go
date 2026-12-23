@@ -125,7 +125,7 @@ func TestCompactLevel2Summarizes(t *testing.T) {
 	cfg := contextmgr.Config{ContextWindow: 400, BytesPerToken: 1, SafetyFactor: 1, Summarizer: sum, SummaryModel: "small"}
 	c := contextmgr.NewCompactor(cfg, contextmgr.NewEstimator(cfg, 0))
 	var used conversation.Usage
-	info := c.Compact(context.Background(), st, func(u conversation.Usage) error { used = used.Add(u); return nil })
+	info := c.Compact(context.Background(), st, func(m run.ModelCall) error { used = used.Add(m.Usage); return nil })
 	if info == nil || info.Level != 2 || info.Summarized != 3 || info.Dropped != 0 {
 		t.Fatalf("info = %+v", info)
 	}
