@@ -55,7 +55,7 @@ err = ag.Resume(ctx, runID) // Sync 审批全部决策后恢复，事件续写�
 - 多副本部署：请求、审批与恢复可能落在不同副本上；
 - 需要断线续读，或保留会话历史。
 
-> `contrib/sqlstore` 需要根模块 v0.9.3 以上。SQLite 已通过全部契约测试与重启恢复测试；PostgreSQL 的测试已编写，但尚未在真实实例上运行，使用前请先执行 `make contrib-integration`。
+> `contrib/sqlstore` 需要根模块 v0.9.3 以上。SQLite 与 PostgreSQL（真实实例）均已通过全部契约测试与重启恢复测试。
 
 **1. 建表。** 框架不会自动建表。导出建表语句，纳入自己的迁移工具：
 
@@ -464,7 +464,7 @@ contrib 模块依赖已发布的根模块版本（`contrib/sqlstore`、`contrib/
 | M4 生态与质量 | 已完成：`contrib/speech/openai`（与 `qwen` 共用 `TranscriberContract` 契约测试集）、`contrib/sqltool`、`contrib/otel`、`contrib/mcp`、`contrib/sandbox`、`contrib/eval`，`agenttest` 录制回放；待办：发布 `v1.0.0` |
 | RAG 知识检索 | 已完成（设计文档外新增）：`core/knowledge`、`Embedder` 端口与 OpenAI 兼容实现、`app/rag`、`knowledge_search` 工具与自动检索、按发起人过滤、引用事件与审计、压缩折叠；`contrib/pgvector`、`contrib/qdrant`（与内存实现共用 `VectorStoreContract`） |
 | 多厂商模型 | 已完成（设计文档外新增）：`adapter/anthropic`、`adapter/gemini`（含向量化）、统一错误 `ProviderError`、`LLMContract` 契约测试集；真实接口验证见 `make integration` |
-| 持久化存储 | 已完成（设计文档外新增）：`contrib/sqlstore`、增量事件合并 `WithDeltaMerging`、跨实例取消与中断恢复（`WithLease` / `RecoverInterrupted`）、四个仓储的契约测试集；待办：在真实 PostgreSQL 上验证 |
+| 持久化存储 | 已完成（设计文档外新增）：`contrib/sqlstore`、`contrib/redisstream`、增量事件合并 `WithDeltaMerging`、跨实例取消与中断恢复（`WithLease` / `RecoverInterrupted`）、四个仓储的契约测试集 |
 | M5 实时语音对话 | 待开发 |
 
 ## 开发
