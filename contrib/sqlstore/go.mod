@@ -6,7 +6,7 @@ toolchain go1.25.13
 
 require (
 	github.com/jackc/pgx/v5 v5.7.6
-	go.qbxhub.com/agentkit-go v0.9.1
+	go.qbxhub.com/agentkit-go v0.9.3
 	modernc.org/sqlite v1.38.2
 )
 
@@ -28,6 +28,3 @@ require (
 	modernc.org/mathutil v1.7.1 // indirect
 	modernc.org/memory v1.11.0 // indirect
 )
-
-// 需要 v0.9.1 之后新增的契约测试。根模块发布新版本后，改为依赖该版本并删除 replace。
-replace go.qbxhub.com/agentkit-go => ../..
